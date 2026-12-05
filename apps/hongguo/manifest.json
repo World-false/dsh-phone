@@ -1,0 +1,54 @@
+{
+  "id": "hongguo",
+  "name": "红果",
+  "version": "1.0.0",
+  "description": "在线短剧播放器，支持双片源自动切换、搜剧、换一批、选集自动连播、续播历史与助手完成任务时自动暂停。",
+  "category": "media",
+  "entry": "index.html",
+  "icon": "icon.svg",
+  "window": {
+    "defaultMode": "mini",
+    "minWidth": 260,
+    "minHeight": 360
+  },
+  "backend": {
+    "enabled": true,
+    "entry": "backend/index.js",
+    "healthPath": "/health",
+    "idleTimeoutMs": 300000
+  },
+  "permissions": {
+    "required": [
+      {
+        "id": "ui.window",
+        "reason": "展示红果短剧列表与播放器界面，并在小手机、大手机和平板窗口间自适应"
+      },
+      {
+        "id": "storage.private",
+        "reason": "在应用私有空间保存你的看剧历史、续播位置、倍速与片源偏好"
+      }
+    ],
+    "optional": [
+      {
+        "id": "device.appearance",
+        "reason": "同步小手机当前的深浅色主题与界面语言"
+      },
+      {
+        "id": "ui.fullscreen",
+        "reason": "在观影时支持一键进入或退出全屏播放"
+      },
+      {
+        "id": "ui.pip",
+        "reason": "在播放时启用视频画中画悬浮播放"
+      },
+      {
+        "id": "dsh.readStatus",
+        "reason": "感知 DSH 助手运行状态并在任务完成时自动暂停提醒"
+      },
+      {
+        "id": "system.localBackend",
+        "reason": "运行红果片源与视频解密服务（用于拉取剧集目录、转码封面及解密播放视频流）"
+      }
+    ]
+  }
+}

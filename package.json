@@ -1,0 +1,62 @@
+{
+  "name": "dsh-phone",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "DSH 独立小手机插件：统一宿主中转层、三档十三大项权限治理、零第三方运行依赖的个人应用宿主",
+  "type": "module",
+  "main": "./adapters/dsh-plugin-entry.js",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./adapters/dsh-plugin-entry.js",
+    "./client": "./adapters/dsh-client-entry.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./icon": "./icon.svg",
+    "./icon.svg": "./icon.svg"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "LICENSE",
+    "adapters",
+    "apps",
+    "config",
+    "docs",
+    "sdk",
+    "server",
+    "tools",
+    "web"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ]
+    }
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "preview": "node server/index.js --preview",
+    "test": "node --test \"tests/**/*.test.js\"",
+    "test:unit": "node --test \"tests/unit/*.test.js\"",
+    "test:integration": "node --test \"tests/integration/*.test.js\"",
+    "test:toolchain": "node --test \"tests/toolchain/*.test.js\"",
+    "test:apps": "node --test \"tests/apps/*.test.js\"",
+    "app:create": "node tools/create-app.js",
+    "app:check": "node tools/check-app.js",
+    "app:pack": "node tools/pack-app.js"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

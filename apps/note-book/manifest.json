@@ -1,0 +1,56 @@
+{
+  "id": "note-book",
+  "name": "便签",
+  "version": "1.0.0",
+  "description": "轻量干净的个人便签本：支持本地私密存储、单文件导入导出、一键复制、填入 DSH 输入框、挂载快捷按钮及跨应用传数据。",
+  "category": "productivity",
+  "entry": "index.html",
+  "icon": "icon.svg",
+  "window": {
+    "defaultMode": "mini",
+    "minWidth": 300,
+    "minHeight": 460
+  },
+  "permissions": {
+    "required": [
+      {
+        "id": "ui.window",
+        "reason": "展示便签界面并记住你顺手的窗口大小"
+      },
+      {
+        "id": "storage.private",
+        "reason": "把你的便签安全保存在应用自己的隔离数据区"
+      }
+    ],
+    "optional": [
+      {
+        "id": "device.appearance",
+        "reason": "自动跟随小手机的深浅色主题与语言设置"
+      },
+      {
+        "id": "clipboard.write",
+        "reason": "点击一键复制时把当前便签内容写入系统剪贴板"
+      },
+      {
+        "id": "files.pickSingle",
+        "reason": "让你手动挑选一个 .md 或 .txt 文件导入为便签"
+      },
+      {
+        "id": "files.saveSingle",
+        "reason": "让你把当前便签手动导出保存为单个 .md 或 .txt 文件"
+      },
+      {
+        "id": "dsh.fillInput",
+        "reason": "一键把选中便签填入 DSH 输入框（绝不自动发送）"
+      },
+      {
+        "id": "dsh.quickButton",
+        "reason": "在 DSH 固定快捷栏挂载“记一条便签”按钮并响应点击"
+      },
+      {
+        "id": "apps.shareData",
+        "reason": "把选中便签内容发送给小手机里的另一个应用"
+      }
+    ]
+  }
+}

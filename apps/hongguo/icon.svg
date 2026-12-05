@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Drama Break">
+  <defs>
+    <linearGradient id="bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ff5d5d"/>
+      <stop offset="1" stop-color="#c61d4b"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="12" y1="8" x2="40" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.42"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="6" width="36" height="52" rx="10" fill="url(#bg)"/>
+  <rect x="4" y="6" width="36" height="52" rx="10" fill="url(#sheen)"/>
+  <circle cx="44" cy="42" r="16" fill="#ffffff"/>
+  <path d="M40 34.5v15a1.6 1.6 0 0 0 2.45 1.36l11.6-7.5a1.6 1.6 0 0 0 0-2.72l-11.6-7.5A1.6 1.6 0 0 0 40 34.5Z" fill="#c61d4b"/>
+  <path d="M12 33h12" stroke="#ffffff" stroke-opacity="0.55" stroke-width="3" stroke-linecap="round"/>
+  <path d="M12 24h20" stroke="#ffffff" stroke-opacity="0.35" stroke-width="3" stroke-linecap="round"/>
+</svg>

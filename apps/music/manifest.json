@@ -1,0 +1,57 @@
+{
+  "id": "music",
+  "name": "音乐",
+  "version": "1.0.0",
+  "description": "在线搜歌、随便听听热榜、同步滚动歌词、歌单收藏与本地音频播放，支持后台不断音与两级音量实时联动。",
+  "category": "media",
+  "entry": "index.html",
+  "icon": "icon.svg",
+  "window": {
+    "defaultMode": "mini",
+    "minWidth": 260,
+    "minHeight": 360
+  },
+  "backend": {
+    "enabled": true,
+    "entry": "backend/index.js",
+    "healthPath": "/health",
+    "idleTimeoutMs": 300000
+  },
+  "permissions": {
+    "required": [
+      {
+        "id": "ui.window",
+        "reason": "展示播放器界面并自适应小手机、大手机与平板布局"
+      },
+      {
+        "id": "storage.private",
+        "reason": "保存你的收藏歌单、最近曲目与播放偏好"
+      }
+    ],
+    "optional": [
+      {
+        "id": "device.appearance",
+        "reason": "自动跟随小手机的深浅色主题与语言设置"
+      },
+      {
+        "id": "lifecycle.background",
+        "reason": "切回桌面或切换其他应用时继续在后台播放不断音"
+      },
+      {
+        "id": "files.pickSingle",
+        "reason": "让你手动挑选电脑上的本地音频文件进行播放"
+      },
+      {
+        "id": "tools.mediaRun",
+        "reason": "使用受控媒体工具（ffprobe）查看本地音轨编码、采样率与时长"
+      },
+      {
+        "id": "system.localBackend",
+        "reason": "运行音乐在线搜索、热歌榜单、歌词获取与音频流解析后台服务"
+      }
+    ]
+  },
+  "externalTools": [
+    "media.probe"
+  ]
+}

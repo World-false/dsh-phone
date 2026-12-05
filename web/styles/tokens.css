@@ -1,0 +1,102 @@
+/* DSH 小手机设计令牌（零依赖原生 CSS 变量，支持浅色/深色主题） */
+:root {
+  --font-sans: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "Consolas", monospace;
+
+  /* 主题色板 - 浅色模式 */
+  --bg-canvas: #eef2f7;
+  --bg-stage-backdrop: rgba(15, 23, 42, 0.42);
+  --bg-phone-bezel: #181c24;
+  --bg-phone-surface: #f8fafc;
+  --bg-surface-elevated: #ffffff;
+  --bg-surface-muted: #f1f5f9;
+  --bg-surface-hover: #e2e8f0;
+  --bg-glass: rgba(255, 255, 255, 0.84);
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --text-inverse: #ffffff;
+
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.16);
+
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+
+  --success: #16a34a;
+  --success-soft: rgba(22, 163, 74, 0.14);
+  --warning: #d97706;
+  --warning-soft: rgba(217, 119, 6, 0.14);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.12);
+
+  /* 圆角与阴影 */
+  --radius-phone: 28px;
+  --radius-lg: 16px;
+  --radius-md: 12px;
+  --radius-sm: 8px;
+  --radius-pill: 9999px;
+
+  --shadow-phone: 0 24px 60px rgba(15, 23, 42, 0.22), 0 4px 16px rgba(15, 23, 42, 0.1);
+  --shadow-popover: 0 14px 36px rgba(15, 23, 42, 0.18);
+  --shadow-card: 0 2px 8px rgba(15, 23, 42, 0.06);
+
+  /* 窗口预设尺寸 */
+  --phone-mini-width: 280px;
+  --phone-mini-height: 420px;
+  --phone-large-width: 430px;
+  --phone-large-height: 780px;
+  --phone-tablet-width: 900px;
+  --phone-tablet-height: 660px;
+  --phone-min-width: 260px;
+  --phone-min-height: 380px;
+
+  /* 动效曲线令牌 */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  --z-base: 1;
+  --z-app-bar: 10;
+  --z-drawer: 30;
+  --z-popover: 40;
+  --z-pip: 50;
+  --z-modal: 80;
+  --z-toast: 100;
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #0b1120;
+  --bg-stage-backdrop: rgba(2, 6, 23, 0.68);
+  --bg-phone-bezel: #090d16;
+  --bg-phone-surface: #0f172a;
+  --bg-surface-elevated: #1e293b;
+  --bg-surface-muted: #162032;
+  --bg-surface-hover: #293548;
+  --bg-glass: rgba(30, 41, 59, 0.88);
+
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --text-inverse: #0f172a;
+
+  --border-subtle: rgba(148, 163, 184, 0.16);
+  --border-strong: rgba(148, 163, 184, 0.28);
+
+  --accent: #3b82f6;
+  --accent-hover: #60a5fa;
+  --accent-soft: rgba(59, 130, 246, 0.18);
+
+  --success: #22c55e;
+  --success-soft: rgba(34, 197, 94, 0.18);
+  --warning: #f59e0b;
+  --warning-soft: rgba(245, 158, 11, 0.18);
+  --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.18);
+
+  --shadow-phone: 0 28px 70px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(148, 163, 184, 0.14);
+  --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.26);
+}

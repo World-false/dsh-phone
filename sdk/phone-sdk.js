@@ -1,0 +1,419 @@
+/**
+ * DSH 小手机官方应用前端 SDK（纯浏览器端，明文可读，零依赖）。
+ * 挂载全局 window.PhoneSDK，供 <script src="/sdk/phone-sdk.js"></script> 直接使用。
+ */
+
+(function attachPhoneSdk(globalScope) {
+  const CHANNEL = 'dsh-phone-rpc';
+const DEFAULT_TIMEOUT_MS = 30000;
+
+function detectAppContext() {
+  if (typeof window === 'undefined') {
+    return { appId: '', instanceToken: '' };
+  }
+  const params = new URLSearchParams(window.location?.search || '');
+  const instanceToken = params.get('instanceToken') || '';
+  const match = (window.location?.pathname || '').match(/\/app-runtime\/([^/]+)/);
+  const appId = match ? decodeURIComponent(match[1]) : params.get('appId') || '';
+  return { appId, instanceToken };
+}
+
+function clampVolume(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 1;
+  return Math.min(1, Math.max(0, num));
+}
+
+function base64ToUint8Array(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function createSdkInstance() {
+  const context = detectAppContext();
+  let reqCounter = 0;
+  let timeoutMs = DEFAULT_TIMEOUT_MS;
+  let targetOrigin = '*';
+  const pending = new Map();
+  const eventListeners = new Map();
+  const boundMediaElements = new Set();
+
+  const volumeState = {
+    masterVolume: 1,
+    masterMuted: false,
+    appVolume: 1,
+    appMuted: false,
+    effectiveVolume: 1,
+  };
+
+  function computeEffectiveVolume(state) {
+    if (state.masterMuted || state.appMuted) return 0;
+    if (typeof state.effectiveVolume === 'number' && Number.isFinite(state.effectiveVolume)) {
+      return clampVolume(state.effectiveVolume);
+    }
+    return clampVolume(clampVolume(state.masterVolume) * clampVolume(state.appVolume));
+  }
+
+  function applyVolumeToElement(el) {
+    if (!el) return;
+    const effective = computeEffectiveVolume(volumeState);
+    const muted = Boolean(volumeState.masterMuted || volumeState.appMuted);
+    try {
+      el.volume = effective;
+      el.muted = muted;
+    } catch {
+      // 忽略只读或尚未挂载完成的媒体元素错误
+    }
+  }
+
+  function syncVolumeState(next = {}) {
+    if (typeof next.masterVolume === 'number') volumeState.masterVolume = clampVolume(next.masterVolume);
+    if (typeof next.masterMuted === 'boolean') volumeState.masterMuted = next.masterMuted;
+    if (typeof next.appVolume === 'number') volumeState.appVolume = clampVolume(next.appVolume);
+    if (typeof next.appMuted === 'boolean') volumeState.appMuted = next.appMuted;
+    if (typeof next.effectiveVolume === 'number') {
+      volumeState.effectiveVolume = clampVolume(next.effectiveVolume);
+    } else {
+      volumeState.effectiveVolume =
+        volumeState.masterMuted || volumeState.appMuted
+          ? 0
+          : clampVolume(volumeState.masterVolume * volumeState.appVolume);
+    }
+    for (const el of boundMediaElements) {
+      applyVolumeToElement(el);
+    }
+  }
+
+  function dispatchEvent(eventName, payload) {
+    const handlers = eventListeners.get(eventName);
+    if (!handlers || handlers.size === 0) return;
+    for (const handler of Array.from(handlers)) {
+      try {
+        handler(payload);
+      } catch (err) {
+        console.error(`[PhoneSDK] 事件处理器 ${eventName} 执行异常:`, err);
+      }
+    }
+  }
+
+  function postToHost(message, targetWin) {
+    if (typeof window === 'undefined') return;
+    const hostWin = targetWin || (window.parent && window.parent !== window ? window.parent : window);
+    hostWin.postMessage(message, targetOrigin);
+  }
+
+  function handleMessage(event) {
+    const data = event?.data;
+    if (!data || typeof data !== 'object' || data.channel !== CHANNEL) {
+      return;
+    }
+
+    if (data.type === 'response' && data.id) {
+      const entry = pending.get(data.id);
+      if (!entry) return;
+      pending.delete(data.id);
+      clearTimeout(entry.timer);
+      if (data.ok) {
+        entry.resolve(data.result);
+      } else {
+        const errInfo = data.error || {};
+        const err = new Error(errInfo.message || 'RPC 调用失败');
+        err.code = errInfo.code || 'INTERNAL_ERROR';
+        if (errInfo.permissionId) err.permissionId = errInfo.permissionId;
+        err.details = errInfo;
+        entry.reject(err);
+      }
+      return;
+    }
+
+    if (data.type === 'event' && data.event) {
+      if (data.event === 'heartbeatPing') {
+        postToHost(
+          {
+            channel: CHANNEL,
+            type: 'event',
+            event: 'heartbeatPong',
+            appId: context.appId,
+            instanceToken: context.instanceToken,
+            payload: {
+              ts: data.payload?.ts ?? Date.now(),
+              pongTs: Date.now(),
+            },
+          },
+          event.source
+        );
+      } else if (data.event === 'volumeChanged' && data.payload) {
+        syncVolumeState(data.payload);
+      }
+      dispatchEvent(data.event, data.payload);
+    }
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('message', handleMessage);
+  }
+
+  function rpcCall(method, params = {}) {
+    if (typeof window === 'undefined') {
+      const err = new Error('PhoneSDK 只能在浏览器环境中通过 postMessage 调用');
+      err.code = 'DSH_UNAVAILABLE';
+      return Promise.reject(err);
+    }
+    const id = `req_${Date.now()}_${++reqCounter}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        const err = new Error(`RPC 调用超时: ${method}`);
+        err.code = 'TIMEOUT';
+        reject(err);
+      }, timeoutMs);
+
+      pending.set(id, { resolve, reject, timer });
+
+      postToHost({
+        channel: CHANNEL,
+        type: 'request',
+        id,
+        appId: context.appId,
+        instanceToken: context.instanceToken,
+        method,
+        params,
+      });
+    });
+  }
+
+  const sdk = {
+    version: '0.1.0',
+
+    _configure(options = {}) {
+      if (typeof options.appId === 'string') context.appId = options.appId;
+      if (typeof options.instanceToken === 'string') context.instanceToken = options.instanceToken;
+      if (typeof options.targetOrigin === 'string') targetOrigin = options.targetOrigin;
+      if (typeof options.timeoutMs === 'number' && options.timeoutMs > 0) timeoutMs = options.timeoutMs;
+    },
+
+    _handleMessage: handleMessage,
+
+    ui: {
+      setTitle(title) {
+        return rpcCall('ui.setTitle', { title });
+      },
+      requestWindowMode(mode) {
+        return rpcCall('ui.requestWindowMode', { mode });
+      },
+      setFullscreen(enabled) {
+        return rpcCall('ui.setFullscreen', { enabled: Boolean(enabled) });
+      },
+      openPipVideo({ src, title, currentTime } = {}) {
+        return rpcCall('ui.openPipVideo', { src, title, currentTime });
+      },
+      closePipVideo() {
+        return rpcCall('ui.closePipVideo', {});
+      },
+    },
+
+    storage: {
+      get(key) {
+        return rpcCall('storage.get', { key });
+      },
+      set(key, value) {
+        return rpcCall('storage.set', { key, value });
+      },
+      remove(key) {
+        return rpcCall('storage.remove', { key });
+      },
+      listKeys() {
+        return rpcCall('storage.listKeys', {});
+      },
+      writeFile(relPath, contentBase64OrText) {
+        return rpcCall('storage.writeFile', { relPath, content: contentBase64OrText });
+      },
+      readFile(relPath) {
+        return rpcCall('storage.readFile', { relPath });
+      },
+    },
+
+    device: {
+      getAppearance() {
+        return rpcCall('device.getAppearance', {});
+      },
+      getBasicState() {
+        return rpcCall('device.getBasicState', {});
+      },
+    },
+
+    lifecycle: {
+      setBackgroundKeepAlive(enabled) {
+        return rpcCall('lifecycle.setBackgroundKeepAlive', { enabled: Boolean(enabled) });
+      },
+      scheduleAlarm({ id, delayMs, payload } = {}) {
+        return rpcCall('lifecycle.scheduleAlarm', { id, delayMs, payload });
+      },
+      playSound(presetOrUrl) {
+        return rpcCall('lifecycle.playSound', { target: presetOrUrl });
+      },
+      notify({ title, body } = {}) {
+        return rpcCall('lifecycle.notify', { title, body });
+      },
+    },
+
+    net: {
+      request({ url, method = 'GET', headers, body } = {}) {
+        return rpcCall('net.request', { url, method, headers, body });
+      },
+      getMediaProxyUrl(targetUrl) {
+        return rpcCall('net.getMediaProxyUrl', { url: targetUrl });
+      },
+      openExternal(url) {
+        return rpcCall('net.openExternal', { url });
+      },
+    },
+
+    clipboard: {
+      writeText(text) {
+        return rpcCall('clipboard.writeText', { text });
+      },
+      readText() {
+        return rpcCall('clipboard.readText', {});
+      },
+    },
+
+    files: {
+      async pickSingle({ accept } = {}) {
+        const picked = await rpcCall('files.pickSingle', { accept });
+        if (!picked) return null;
+        return {
+          ...picked,
+          async text() {
+            if (typeof picked.textContent === 'string') return picked.textContent;
+            if (typeof picked.contentBase64 === 'string') {
+              return new TextDecoder().decode(base64ToUint8Array(picked.contentBase64));
+            }
+            return rpcCall('files.readPickedText', { handle: picked.handle });
+          },
+          async arrayBuffer() {
+            if (typeof picked.contentBase64 === 'string') {
+              return base64ToUint8Array(picked.contentBase64).buffer;
+            }
+            const res = await rpcCall('files.readPickedBase64', { handle: picked.handle });
+            return base64ToUint8Array(res?.contentBase64 || '').buffer;
+          },
+        };
+      },
+      saveSingle({ suggestedName, content, encoding = 'utf8' } = {}) {
+        return rpcCall('files.saveSingle', { suggestedName, content, encoding });
+      },
+    },
+
+    apps: {
+      launch(targetAppId, payload) {
+        return rpcCall('apps.launch', { targetAppId, payload });
+      },
+      sendData(targetAppId, data) {
+        return rpcCall('apps.sendData', { targetAppId, data });
+      },
+    },
+
+    dsh: {
+      getAssistantStatus() {
+        return rpcCall('dsh.getAssistantStatus', {});
+      },
+      fillInput(text) {
+        return rpcCall('dsh.fillInput', { text });
+      },
+      registerQuickButton({ id, label, icon } = {}) {
+        return rpcCall('dsh.registerQuickButton', { id, label, icon });
+      },
+      sendMessage(text) {
+        return rpcCall('dsh.sendMessage', { text });
+      },
+      callLlmSilent({ prompt, system } = {}) {
+        return rpcCall('dsh.callLlmSilent', { prompt, system });
+      },
+      registerTool(toolSchema) {
+        return rpcCall('dsh.registerTool', { toolSchema });
+      },
+      readChats(query = {}) {
+        return rpcCall('dsh.readChats', { query });
+      },
+      modifyChats(op) {
+        return rpcCall('dsh.modifyChats', { op });
+      },
+      readMemory(query = {}) {
+        return rpcCall('dsh.readMemory', { query });
+      },
+      getGlobalConfig() {
+        return rpcCall('dsh.getGlobalConfig', {});
+      },
+      setGlobalConfig(patch) {
+        return rpcCall('dsh.setGlobalConfig', { patch });
+      },
+    },
+
+    tools: {
+      runMedia({ action, input, options, outputName } = {}) {
+        return rpcCall('tools.runMedia', { action, input, options, outputName });
+      },
+    },
+
+    backend: {
+      fetch(subPath, init = {}) {
+        return rpcCall('backend.fetch', { subPath, init });
+      },
+    },
+
+    audio: {
+      bindMediaElement(audioOrVideoEl) {
+        if (!audioOrVideoEl) {
+          throw new Error('bindMediaElement 需要传入 audio 或 video DOM 元素');
+        }
+        boundMediaElements.add(audioOrVideoEl);
+        applyVolumeToElement(audioOrVideoEl);
+        return () => {
+          boundMediaElements.delete(audioOrVideoEl);
+        };
+      },
+      getEffectiveVolume() {
+        return computeEffectiveVolume(volumeState);
+      },
+      getVolumeState() {
+        return { ...volumeState, effectiveVolume: computeEffectiveVolume(volumeState) };
+      },
+      _syncVolumeState: syncVolumeState,
+    },
+
+    events: {
+      on(eventName, handler) {
+        if (typeof handler !== 'function') {
+          throw new TypeError('events.on 的 handler 必须是函数');
+        }
+        let set = eventListeners.get(eventName);
+        if (!set) {
+          set = new Set();
+          eventListeners.set(eventName, set);
+        }
+        set.add(handler);
+        return () => {
+          set.delete(handler);
+        };
+      },
+      off(eventName, handler) {
+        const set = eventListeners.get(eventName);
+        if (set) set.delete(handler);
+      },
+    },
+  };
+
+  return sdk;
+}
+
+const PhoneSDK = createSdkInstance();
+
+if (globalScope) {
+  globalScope.PhoneSDK = PhoneSDK;
+}
+})(typeof window !== 'undefined' ? window : globalThis);

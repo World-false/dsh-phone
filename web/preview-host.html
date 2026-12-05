@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DSH 小手机 · 独立本地预览工作台</title>
+  <link rel="stylesheet" href="./web/styles/tokens.css" />
+  <link rel="stylesheet" href="./web/styles/shell.css" />
+</head>
+<body>
+  <div class="preview-workspace">
+    <!-- 左/中：完整小手机工作区 -->
+    <div class="preview-left-area">
+      <div class="preview-header-strip">
+        <div>
+          <strong>DSH 小手机独立预览工作台</strong>
+          <span style="margin-left:8px;font-size:12px;color:var(--text-muted);">左侧为完整小手机外壳，右侧可展开 DSH 模拟宿主台</span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <a href="./index.html" target="_blank" class="btn-secondary btn-sm" style="text-decoration:none;">单独打开小手机</a>
+        </div>
+      </div>
+
+      <div id="preview-collapsed-hint" class="preview-collapsed-hint hidden">
+        <div>小手机已收起（后台保活应用仍在运行）</div>
+        <div style="font-size:12px;">点击右下角圆形按钮重新展开</div>
+      </div>
+
+      <div id="preview-phone-wrap" class="preview-phone-wrap">
+        <iframe
+          id="preview-phone-iframe"
+          class="preview-phone-iframe"
+          src="./index.html?embedded=1"
+          title="DSH 小手机"
+          allow="microphone; camera; display-capture; geolocation"
+        ></iframe>
+      </div>
+    </div>
+
+    <!-- 右侧：可折叠 DSH 模拟宿主台 -->
+    <aside id="preview-dsh-sidebar" class="preview-dsh-sidebar" aria-label="DSH 模拟宿主台"></aside>
+  </div>
+
+  <!-- 右下角小手机收起/展开圆按钮 -->
+  <button type="button" id="preview-fab" class="preview-fab" title="收起/展开小手机">收起</button>
+
+  <script type="module">
+    import { createApiClient } from './web/js/api-client.js';
+    import { createDshQuickbar } from './web/js/dsh-quickbar.js';
+
+    const api = createApiClient('');
+    const sidebarEl = document.getElementById('preview-dsh-sidebar');
+    const phoneWrapEl = document.getElementById('preview-phone-wrap');
+    const hintEl = document.getElementById('preview-collapsed-hint');
+    const fabBtn = document.getElementById('preview-fab');
+
+    let phoneCollapsed = false;
+
+    function syncCollapseUi() {
+      phoneWrapEl.classList.toggle('is-collapsed', phoneCollapsed);
+      hintEl.classList.toggle('hidden', !phoneCollapsed);
+      fabBtn.textContent = phoneCollapsed ? '手机' : '收起';
+      fabBtn.title = phoneCollapsed ? '展开小手机' : '收起小手机';
+    }
+
+    fabBtn.addEventListener('click', () => {
+      phoneCollapsed = !phoneCollapsed;
+      syncCollapseUi();
+    });
+
+    window.addEventListener('message', (event) => {
+      if (event?.data?.type === 'dsh-phone:collapse') {
+        phoneCollapsed = true;
+        syncCollapseUi();
+      }
+    });
+
+    createDshQuickbar({
+      containerEl: sidebarEl,
+      api,
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>便签</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app" class="nb-shell">
+    <header class="nb-topbar">
+      <div class="nb-brand">
+        <button id="btn-back-list" class="nb-icon-btn nb-only-mobile hidden" type="button" title="返回列表">←</button>
+        <span class="nb-logo" aria-hidden="true">📝</span>
+        <div class="nb-brand-text">
+          <h1 id="app-heading">便签</h1>
+          <span id="save-status" class="nb-save-status">就绪</span>
+        </div>
+      </div>
+      <div class="nb-top-actions">
+        <div class="nb-mode-group" aria-label="窗口形态">
+          <button type="button" class="nb-chip-btn" data-win-mode="mini" title="小手机布局">小屏</button>
+          <button type="button" class="nb-chip-btn" data-win-mode="large" title="大手机布局">大屏</button>
+          <button type="button" class="nb-chip-btn" data-win-mode="tablet" title="平板双栏布局">平板</button>
+        </div>
+        <button id="btn-new-note" class="nb-primary-btn" type="button">+ 新建</button>
+      </div>
+    </header>
+
+    <div id="storage-warning" class="nb-banner is-warning hidden">
+      <span id="storage-warning-text">私有存储权限未开启，当前便签仅暂存在内存中。</span>
+      <button id="btn-retry-storage" class="nb-banner-btn" type="button">申请授权</button>
+    </div>
+
+    <div id="dsh-quick-bar" class="nb-quick-bar">
+      <div class="nb-quick-info">
+        <span class="nb-dot" id="quick-btn-dot"></span>
+        <span id="quick-btn-status">DSH 快捷入口：未挂载</span>
+      </div>
+      <div class="nb-quick-actions">
+        <button id="btn-mount-quick" class="nb-ghost-btn" type="button">挂载“记一条便签”</button>
+        <button id="btn-import-file" class="nb-ghost-btn" type="button">导入 .md/.txt</button>
+      </div>
+    </div>
+
+    <main class="nb-workspace" id="workspace" data-pane="list">
+      <aside class="nb-sidebar" aria-label="便签列表">
+        <div class="nb-search-wrap">
+          <input
+            id="search-input"
+            class="nb-search-input"
+            type="search"
+            placeholder="搜索标题、正文或标签..."
+            autocomplete="off"
+          />
+          <span id="note-count" class="nb-count-pill">0 条</span>
+        </div>
+        <ul id="note-list" class="nb-note-list"></ul>
+      </aside>
+
+      <section class="nb-editor-pane" aria-label="便签编辑器">
+        <div id="editor-empty" class="nb-empty-state hidden">
+          <div class="nb-empty-icon">🗒️</div>
+          <p>还没有选中的便签</p>
+          <button id="btn-empty-new" class="nb-primary-btn" type="button">写第一条便签</button>
+        </div>
+
+        <div id="editor-card" class="nb-editor-card">
+          <div class="nb-editor-meta-row">
+            <input
+              id="note-title"
+              class="nb-title-input"
+              type="text"
+              placeholder="输入便签标题..."
+              maxlength="120"
+            />
+            <button id="btn-pin-note" class="nb-icon-btn" type="button" title="置顶便签">📌</button>
+            <button id="btn-delete-note" class="nb-icon-btn is-danger" type="button" title="删除便签">🗑</button>
+          </div>
+
+          <div class="nb-tags-row">
+            <input
+              id="note-tags"
+              class="nb-tags-input"
+              type="text"
+              placeholder="标签（用逗号分隔，例如：灵感, 待办）"
+            />
+            <span id="note-stats" class="nb-stats-text">0 字</span>
+          </div>
+
+          <textarea
+            id="note-content"
+            class="nb-content-textarea"
+            placeholder="在这里写下想法、草稿或待办事项...&#10;&#10;支持一键复制到剪贴板、导出 .md/.txt、填入 DSH 输入框（不自动发送），或传送给其他应用。"
+          ></textarea>
+
+          <div id="degrade-hint" class="nb-banner is-info hidden">
+            <span id="degrade-hint-text"></span>
+            <button id="btn-close-hint" class="nb-banner-close" type="button" aria-label="关闭提示">✕</button>
+          </div>
+
+          <footer class="nb-action-bar">
+            <button id="btn-copy-note" class="nb-action-btn" type="button">
+              <span>📋</span><span>一键复制</span>
+            </button>
+            <button id="btn-fill-dsh" class="nb-action-btn is-accent" type="button">
+              <span>✨</span><span>填入 DSH（不发送）</span>
+            </button>
+            <button id="btn-export-note" class="nb-action-btn" type="button">
+              <span>💾</span><span>导出文件</span>
+            </button>
+            <button id="btn-share-app" class="nb-action-btn" type="button">
+              <span>📤</span><span>传给其他应用</span>
+            </button>
+          </footer>
+        </div>
+      </section>
+    </main>
+
+    <div id="modal-backdrop" class="nb-modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="nb-modal" id="modal-box"></div>
+    </div>
+
+    <div id="toast-host" class="nb-toast-host" aria-live="polite"></div>
+  </div>
+
+  <script src="../../sdk/phone-sdk.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

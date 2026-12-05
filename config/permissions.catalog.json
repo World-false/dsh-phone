@@ -1,0 +1,531 @@
+{
+  "version": 1,
+  "riskLevels": [
+    {
+      "id": "low",
+      "label": "低风险",
+      "badge": "green",
+      "defaultPolicy": "allow",
+      "description": "常规界面展示、应用私有存储与基础非隐私状态，安装时默认全部开启。"
+    },
+    {
+      "id": "medium",
+      "label": "中风险",
+      "badge": "yellow",
+      "defaultPolicy": "ask",
+      "description": "涉及后台保活、白名单联网、单文件交互、受控工具与 DSH 浅层配合，按手机默认规则初始化，用时可弹窗询问。"
+    },
+    {
+      "id": "high",
+      "label": "高风险",
+      "badge": "red",
+      "defaultPolicy": "deny",
+      "forceDefaultDeny": true,
+      "description": "涉及隐私采集、无限制联网、大模型额度消耗、DSH 隐私或电脑系统安全，安装时强制全部默认关闭，开启前必须确认大白话后果警告。"
+    }
+  ],
+  "categories": [
+    {
+      "id": "ui",
+      "order": 1,
+      "risk": "low",
+      "name": "界面与窗口控制",
+      "description": "允许应用展示页面、调整与记住常用窗口大小、全屏或开启视频悬浮小窗。",
+      "defaultState": "allow",
+      "permissions": [
+        {
+          "id": "ui.window",
+          "name": "调整与记住窗口大小",
+          "description": "允许应用展示页面、切换或记住顺手的窗口大小",
+          "warning": null,
+          "risk": "low",
+          "category": "ui",
+          "defaultState": "allow"
+        },
+        {
+          "id": "ui.fullscreen",
+          "name": "全屏显示",
+          "description": "允许应用申请全屏显示",
+          "warning": null,
+          "risk": "low",
+          "category": "ui",
+          "defaultState": "allow"
+        },
+        {
+          "id": "ui.pip",
+          "name": "视频悬浮小窗",
+          "description": "允许应用把视频放到手机角落小窗悬浮播放",
+          "warning": null,
+          "risk": "low",
+          "category": "ui",
+          "defaultState": "allow"
+        }
+      ]
+    },
+    {
+      "id": "storage",
+      "order": 2,
+      "risk": "low",
+      "name": "应用私有存储",
+      "description": "仅读写本应用自己的独立隔离数据空间，不能访问其他应用或电脑硬盘目录。",
+      "defaultState": "allow",
+      "permissions": [
+        {
+          "id": "storage.private",
+          "name": "读写本应用私有数据",
+          "description": "只能读写它自己名下的小仓库，碰不到别的应用和硬盘文件",
+          "warning": null,
+          "risk": "low",
+          "category": "storage",
+          "defaultState": "allow"
+        }
+      ]
+    },
+    {
+      "id": "device",
+      "order": 3,
+      "risk": "low",
+      "name": "外观与基础设备状态",
+      "description": "读取深浅色主题、语言、窗口尺寸与联网状态等非隐私信息。",
+      "defaultState": "allow",
+      "permissions": [
+        {
+          "id": "device.appearance",
+          "name": "读取主题与语言",
+          "description": "读取当前是深色还是浅色模式、以及界面语言",
+          "warning": null,
+          "risk": "low",
+          "category": "device",
+          "defaultState": "allow"
+        },
+        {
+          "id": "device.basicState",
+          "name": "读取基础屏幕与联网状态",
+          "description": "知道当前窗口尺寸和是否联网，不涉及个人隐私",
+          "warning": null,
+          "risk": "low",
+          "category": "device",
+          "defaultState": "allow"
+        }
+      ]
+    },
+    {
+      "id": "lifecycle",
+      "order": 4,
+      "risk": "medium",
+      "name": "后台运行与提醒",
+      "description": "控制应用切回桌面后的后台保活、随 DSH 自启、定时唤醒、提示音和桌面通知。",
+      "defaultState": "ask",
+      "permissions": [
+        {
+          "id": "lifecycle.background",
+          "name": "后台继续运行",
+          "description": "切回桌面或别的软件时，让它在后台接着跑（比如听歌）",
+          "warning": "应用切到后台后仍会占用一定内存与电量。",
+          "risk": "medium",
+          "category": "lifecycle",
+          "defaultState": "ask"
+        },
+        {
+          "id": "lifecycle.autostart",
+          "name": "随 DSH 启动自启",
+          "description": "每次打开 DSH 时顺手帮它自动启动",
+          "warning": "打开小手机时会自动在后台拉起该应用。",
+          "risk": "medium",
+          "category": "lifecycle",
+          "defaultState": "ask"
+        },
+        {
+          "id": "lifecycle.alarm",
+          "name": "定时唤醒",
+          "description": "到设定时间把应用拉起来提醒或跑任务",
+          "warning": "应用可在设定的时间点主动唤醒运行。",
+          "risk": "medium",
+          "category": "lifecycle",
+          "defaultState": "ask"
+        },
+        {
+          "id": "lifecycle.sound",
+          "name": "发出提示音",
+          "description": "在需要提醒时播放短提示音（受总音量和单应用音量管住）",
+          "warning": "应用可播放提醒声音，受手机总音量和单应用音量控制。",
+          "risk": "medium",
+          "category": "lifecycle",
+          "defaultState": "ask"
+        },
+        {
+          "id": "lifecycle.notify",
+          "name": "桌面系统通知",
+          "description": "在电脑桌面右下角弹一条提醒通知",
+          "warning": "应用可向系统发送桌面提醒通知。",
+          "risk": "medium",
+          "category": "lifecycle",
+          "defaultState": "ask"
+        }
+      ]
+    },
+    {
+      "id": "net_scoped",
+      "order": 5,
+      "risk": "medium",
+      "name": "指定外部联网",
+      "description": "仅允许通过小手机代理访问应用安装清单里明确列出的域名，禁止访问任意网址或内网。",
+      "defaultState": "ask",
+      "permissions": [
+        {
+          "id": "net.whitelist",
+          "name": "访问清单指定域名",
+          "description": "只允许连接它在安装清单里写明的网址（由小手机代发请求）",
+          "warning": "允许应用向清单白名单里的外部域名发送请求。",
+          "risk": "medium",
+          "category": "net_scoped",
+          "defaultState": "ask"
+        },
+        {
+          "id": "net.mediaProxy",
+          "name": "白名单媒体流代理",
+          "description": "通过小手机代理加载清单指定域名的音频或视频流",
+          "warning": "允许小手机代为拉取清单白名单域名下的音视频流。",
+          "risk": "medium",
+          "category": "net_scoped",
+          "defaultState": "ask"
+        },
+        {
+          "id": "net.openExternal",
+          "name": "确认后打开外部网页",
+          "description": "弹出提示让你确认后，用电脑浏览器打开外部链接",
+          "warning": "经你弹窗确认后，会在电脑默认浏览器打开指定外部链接。",
+          "risk": "medium",
+          "category": "net_scoped",
+          "defaultState": "ask"
+        }
+      ]
+    },
+    {
+      "id": "transfer",
+      "order": 6,
+      "risk": "medium",
+      "name": "剪贴板写入与单文件交互",
+      "description": "允许写入剪贴板、用户亲手选择单个文件读写，以及用户触发的跨应用传数据。",
+      "defaultState": "ask",
+      "permissions": [
+        {
+          "id": "clipboard.write",
+          "name": "写入剪贴板",
+          "description": "把文字复制进系统剪贴板（只写不读）",
+          "warning": "会覆盖你当前剪贴板里复制的内容，但不能偷看原有剪贴板内容。",
+          "risk": "medium",
+          "category": "transfer",
+          "defaultState": "ask"
+        },
+        {
+          "id": "files.pickSingle",
+          "name": "手选单文件读取",
+          "description": "必须由你亲手在弹窗里挑一个文件，应用才能读那一个文件",
+          "warning": "只有你亲手在文件选择框中挑选的那一个文件会被读取。",
+          "risk": "medium",
+          "category": "transfer",
+          "defaultState": "ask"
+        },
+        {
+          "id": "files.saveSingle",
+          "name": "手选单文件保存",
+          "description": "必须由你亲手选保存位置，应用才能导出那一个文件",
+          "warning": "由你手动确认保存路径后导出单个文件。",
+          "risk": "medium",
+          "category": "transfer",
+          "defaultState": "ask"
+        },
+        {
+          "id": "apps.shareData",
+          "name": "主动跨应用传数据",
+          "description": "经过你触发，把一段数据传给小手机里另一个应用",
+          "warning": "允许把当前应用中的数据传给小手机内的另一个指定应用。",
+          "risk": "medium",
+          "category": "transfer",
+          "defaultState": "ask"
+        }
+      ]
+    },
+    {
+      "id": "dsh_shallow",
+      "order": 7,
+      "risk": "medium",
+      "name": "DSH 浅层配合与快捷入口",
+      "description": "不碰聊天隐私和模型额度，仅感知助手空闲/忙碌、填入输入框、挂固定快捷按钮或跳转应用。",
+      "defaultState": "ask",
+      "permissions": [
+        {
+          "id": "dsh.readStatus",
+          "name": "感知助手空闲/忙碌",
+          "description": "只知道 DSH 助手现在是不是正在回话，不看聊天内容",
+          "warning": "仅获取助手是否忙碌的状态标记，不会读取任何对话文本。",
+          "risk": "medium",
+          "category": "dsh_shallow",
+          "defaultState": "ask"
+        },
+        {
+          "id": "dsh.fillInput",
+          "name": "填入 DSH 输入框（不自动发）",
+          "description": "帮你把草稿塞进 DSH 输入框，发不发完全由你点发送",
+          "warning": "会修改 DSH 当前输入框里的草稿文字，但绝不会自动发送。",
+          "risk": "medium",
+          "category": "dsh_shallow",
+          "defaultState": "ask"
+        },
+        {
+          "id": "dsh.quickButton",
+          "name": "挂载固定位置快捷按钮",
+          "description": "让小手机在 DSH 固定位置代画一个按钮，你点它才通知应用",
+          "warning": "会在 DSH 固定快捷栏显示一个按钮，只有你点击后才会通知应用。",
+          "risk": "medium",
+          "category": "dsh_shallow",
+          "defaultState": "ask"
+        },
+        {
+          "id": "apps.launchOther",
+          "name": "打开手机内另一应用",
+          "description": "从当前应用跳去打开小手机里的另一个应用",
+          "warning": "允许当前应用唤起小手机里已安装的另一个应用。",
+          "risk": "medium",
+          "category": "dsh_shallow",
+          "defaultState": "ask"
+        }
+      ]
+    },
+    {
+      "id": "tools_controlled",
+      "order": 8,
+      "risk": "medium",
+      "name": "受控外部工具代跑",
+      "description": "由小手机按固定白名单功能代跑通用工具（如 ffmpeg 音视频处理），应用不能执行任意命令。",
+      "defaultState": "ask",
+      "permissions": [
+        {
+          "id": "tools.mediaRun",
+          "name": "代跑受控媒体/格式工具",
+          "description": "按固定功能选项请小手机代跑如 ffmpeg 等通用工具，不能乱敲命令",
+          "warning": "仅允许调用小手机预置的受控音视频处理动作，处理本应用或你手选的单个文件。",
+          "risk": "medium",
+          "category": "tools_controlled",
+          "defaultState": "ask"
+        }
+      ]
+    },
+    {
+      "id": "privacy_hw",
+      "order": 9,
+      "risk": "high",
+      "name": "隐私采集与硬件设备",
+      "description": "涉及读取剪贴板、调用麦克风、摄像头、截屏录屏与位置等高敏感个人隐私。",
+      "defaultState": "deny",
+      "permissions": [
+        {
+          "id": "clipboard.read",
+          "name": "读取剪贴板",
+          "description": "读取电脑剪贴板中的文本内容",
+          "warning": "⚠️ 后果提示：可能直接读到你刚才复制的密码、验证码或聊天内容",
+          "risk": "high",
+          "category": "privacy_hw",
+          "defaultState": "deny"
+        },
+        {
+          "id": "hardware.mic",
+          "name": "调用麦克风",
+          "description": "使用电脑麦克风录制声音",
+          "warning": "⚠️ 后果提示：允许后应用可以开始录音，请确认你信任它",
+          "risk": "high",
+          "category": "privacy_hw",
+          "defaultState": "deny"
+        },
+        {
+          "id": "hardware.camera",
+          "name": "调用摄像头",
+          "description": "使用电脑摄像头拍摄画面",
+          "warning": "⚠️ 后果提示：允许后应用可以拍照或录像",
+          "risk": "high",
+          "category": "privacy_hw",
+          "defaultState": "deny"
+        },
+        {
+          "id": "hardware.screenCapture",
+          "name": "截屏或录屏",
+          "description": "捕获电脑屏幕图像或视频流",
+          "warning": "⚠️ 后果提示：可能拍下你电脑屏幕上的其他窗口内容",
+          "risk": "high",
+          "category": "privacy_hw",
+          "defaultState": "deny"
+        },
+        {
+          "id": "hardware.location",
+          "name": "获取大致位置",
+          "description": "获取设备所在地理位置信息",
+          "warning": "⚠️ 后果提示：会暴露你当前所在城市或大致地理位置",
+          "risk": "high",
+          "category": "privacy_hw",
+          "defaultState": "deny"
+        }
+      ]
+    },
+    {
+      "id": "net_open",
+      "order": 10,
+      "risk": "high",
+      "name": "无限制联网与本地网络服务",
+      "description": "不受清单域名限制任意连接外网、访问本机/局域网或在本机开网络端口。",
+      "defaultState": "deny",
+      "permissions": [
+        {
+          "id": "net.unrestricted",
+          "name": "不限网址任意联网",
+          "description": "向任意互联网地址发送与接收网络请求",
+          "warning": "⚠️ 后果提示：可以往任意外部网址发数据，存在本地信息外传风险",
+          "risk": "high",
+          "category": "net_open",
+          "defaultState": "deny"
+        },
+        {
+          "id": "net.localLan",
+          "name": "访问本机或局域网服务",
+          "description": "连接 127.0.0.1 本机端口或内网局域网设备",
+          "warning": "⚠️ 后果提示：可探测或连上你电脑本机和家里/公司局域网里的其他服务",
+          "risk": "high",
+          "category": "net_open",
+          "defaultState": "deny"
+        },
+        {
+          "id": "net.listenPort",
+          "name": "在本机开网络端口",
+          "description": "允许应用监听本地网络端口接收外部连接",
+          "warning": "⚠️ 后果提示：会在电脑上监听端口，同局域网里的设备可能连进来",
+          "risk": "high",
+          "category": "net_open",
+          "defaultState": "deny"
+        }
+      ]
+    },
+    {
+      "id": "dsh_ai",
+      "order": 11,
+      "risk": "high",
+      "name": "DSH 对话触发与大模型调用",
+      "description": "直接触发向助手发消息、后台调用大模型或注册成为助手工具，会直接消耗大模型额度。",
+      "defaultState": "deny",
+      "permissions": [
+        {
+          "id": "dsh.sendMessage",
+          "name": "直接代发消息给助手",
+          "description": "无需点击发送，由应用直接向 DSH 助手发出一条对话消息",
+          "warning": "🔥 额度消耗警告：应用会直接把消息发给助手，会真实消耗你的大模型额度/费用并留下对话记录",
+          "quotaWarning": true,
+          "risk": "high",
+          "category": "dsh_ai",
+          "defaultState": "deny"
+        },
+        {
+          "id": "dsh.llmSilent",
+          "name": "后台静默调用 DSH 大模型",
+          "description": "应用在后台直接向 DSH 已配置的大模型发起推理请求",
+          "warning": "🔥 额度消耗警告：应用可能在后台自己调用 DSH 配好的大模型，会悄悄消耗额度/产生费用",
+          "quotaWarning": true,
+          "risk": "high",
+          "category": "dsh_ai",
+          "defaultState": "deny"
+        },
+        {
+          "id": "dsh.registerTool",
+          "name": "注册给助手当工具用",
+          "description": "把应用提供的能力暴露为 DSH 助手可主动调用的工具",
+          "warning": "⚠️ 后果提示：助手对话时可能会自己决定调用这个应用完成操作",
+          "risk": "high",
+          "category": "dsh_ai",
+          "defaultState": "deny"
+        }
+      ]
+    },
+    {
+      "id": "dsh_data",
+      "order": 12,
+      "risk": "high",
+      "name": "DSH 隐私数据与全局控制",
+      "description": "读取或修改 DSH 聊天记录、角色设定、记忆知识库或读写 DSH 全局配置。",
+      "defaultState": "deny",
+      "permissions": [
+        {
+          "id": "dsh.readChats",
+          "name": "读取当前或历史对话",
+          "description": "查看你与 DSH 助手的当前或历史聊天消息",
+          "warning": "⚠️ 后果提示：可以翻看你和 DSH 助手聊过的所有内容",
+          "risk": "high",
+          "category": "dsh_data",
+          "defaultState": "deny"
+        },
+        {
+          "id": "dsh.modifyChats",
+          "name": "修改删除对话或切换角色",
+          "description": "编辑、删除聊天记录或切换当前对话角色",
+          "warning": "⚠️ 后果提示：可能删改你的聊天记录或强行切换正在聊的角色",
+          "risk": "high",
+          "category": "dsh_data",
+          "defaultState": "deny"
+        },
+        {
+          "id": "dsh.readMemory",
+          "name": "读取角色设定/记忆/知识库",
+          "description": "读取角色提示词设定、长期记忆和私有知识库",
+          "warning": "⚠️ 后果提示：可读取你写好的角色设定、个人长期记忆和私有知识库",
+          "risk": "high",
+          "category": "dsh_data",
+          "defaultState": "deny"
+        },
+        {
+          "id": "dsh.globalConfig",
+          "name": "读写 DSH 全局配置",
+          "description": "查看或修改 DSH 宿主全局设置",
+          "warning": "⚠️ 后果提示：能查看甚至改动整个 DSH 的设置，可能影响其他插件和模型配置",
+          "risk": "high",
+          "category": "dsh_data",
+          "defaultState": "deny"
+        }
+      ]
+    },
+    {
+      "id": "system_host",
+      "order": 13,
+      "risk": "high",
+      "name": "电脑本地文件与程序运行",
+      "description": "跨越应用沙箱读写硬盘其他目录、拉起应用自带本地后台程序或执行系统命令。",
+      "defaultState": "deny",
+      "permissions": [
+        {
+          "id": "system.hostFiles",
+          "name": "读写电脑硬盘其他目录",
+          "description": "访问应用私有空间之外的电脑硬盘路径",
+          "warning": "⚠️ 后果提示：能跨出应用小盒子，直接读写甚至删改你电脑硬盘上的其他文件",
+          "risk": "high",
+          "category": "system_host",
+          "defaultState": "deny"
+        },
+        {
+          "id": "system.localBackend",
+          "name": "运行自带本地后台程序",
+          "description": "由小手机托管启动应用自带的本地 Node 后台进程",
+          "warning": "⚠️ 后果提示：会在你电脑上以 Node 进程持续运行应用自带代码，权限远大于普通网页",
+          "risk": "high",
+          "category": "system_host",
+          "defaultState": "deny"
+        },
+        {
+          "id": "system.exec",
+          "name": "执行任意系统命令",
+          "description": "调用电脑操作系统命令行执行任意外部程序",
+          "warning": "🚨 最高级电脑安全警告：相当于让应用直接操作你电脑的命令行，一旦有 Bug 或被提示词注入，可能删除电脑重要文件、运行恶意程序或泄露全盘资料！非极度信任绝对不要打开",
+          "criticalWarning": true,
+          "risk": "high",
+          "category": "system_host",
+          "defaultState": "deny"
+        }
+      ]
+    }
+  ]
+}

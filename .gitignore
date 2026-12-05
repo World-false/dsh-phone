@@ -1,0 +1,28 @@
+# 运行时用户数据与缓存（代码和用户数据彻底分开，升级不覆盖）
+data/
+
+# 打包产物与临时目录
+dist/
+# 例外：红果应用依赖的 openhongguo SDK 把 wasm 放在 dist/ 里，属于随包发布的运行时文件，必须入库
+!apps/hongguo/backend/sdk/openhongguo/dist/
+tmp/
+*.dshphone
+*.dshphone.zip
+
+# 日志与环境文件
+*.log
+.env
+.env.*
+
+# 本地代码图缓存
+.codegraph/
+
+# 系统与编辑器杂项
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# 兜底（本项目坚持零第三方依赖，不安装 node_modules）
+node_modules/
