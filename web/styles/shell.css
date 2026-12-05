@@ -1427,3 +1427,96 @@ button {
     transform: none;
   }
 }
+
+
+/* =========================
+   外观与动效精修（细滚动条、视图切换、图标触感）
+   ========================= */
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+@keyframes phoneViewIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.view-panel:not(.hidden) {
+  animation: phoneViewIn 180ms var(--ease-out);
+}
+
+.desktop-item .app-icon-box {
+  transition: transform 160ms var(--ease-out), box-shadow 160ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .desktop-item:hover .app-icon-box {
+    transform: translateY(-2px) scale(1.03);
+    box-shadow: 0 6px 14px rgba(15, 23, 42, 0.14);
+  }
+}
+
+.desktop-item:active .app-icon-box {
+  transform: scale(0.93);
+}
+
+.nav-btn {
+  transition: transform 120ms var(--ease-out), background-color 140ms ease, color 140ms ease;
+}
+
+.nav-btn:active {
+  transform: scale(0.95);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .view-panel:not(.hidden) {
+    animation: none !important;
+  }
+  .desktop-item:hover .app-icon-box,
+  .desktop-item:active .app-icon-box,
+  .nav-btn:active {
+    transform: none !important;
+  }
+}
+
+
+/* 应用 iframe 抗深色白闪 + 280px 紧凑顶栏去掉与底栏重复的设置按钮 */
+.app-stage,
+.app-stage iframe,
+.app-frame-slot,
+.app-frame-slot iframe {
+  background: var(--bg-phone-surface);
+  color-scheme: light dark;
+}
+
+@media (max-width: 340px) {
+  #btn-settings {
+    display: none;
+  }
+}

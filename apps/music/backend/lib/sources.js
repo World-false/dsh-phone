@@ -1,5 +1,6 @@
 import { askDirectUrl } from '../sources/direct.js';
 import { askJuheUrl } from '../sources/juhe.js';
+import { askGdStudioUrl } from '../sources/gdstudio.js';
 
 const QUALITY_CHAIN = ['320k', '128k'];
 const URL_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -129,6 +130,7 @@ export async function resolveUrl(track) {
   const resolvers = [
     { id: 'direct', run: (q) => askDirectUrl({ platform, track, quality: q }) },
     { id: 'juhe', run: (q) => askJuheUrl({ platform, musicInfo, quality: q }) },
+    { id: 'gdstudio', run: (q) => askGdStudioUrl({ track, quality: q }) },
   ];
 
   for (const resolver of resolvers) {

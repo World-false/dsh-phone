@@ -143,6 +143,41 @@ async function bootstrap() {
     btnThemeEl.title = resolved === 'dark' ? '切换浅色模式' : '切换深色模式';
   }
 
+  window.addEventListener('message', (event) => {
+    const data = event?.data;
+    if (data && data.type === 'dsh-phone:host-theme' && (data.theme === 'dark' || data.theme === 'light')) {
+      config.theme = data.theme;
+      applyTheme(data.theme);
+    }
+  });
+
+  // Esc 逐层退出：弹窗/音量/最近任务抽屉 → 设置页 → 收起小手机
+  window.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    const activeModalClose = document.querySelector('.perm-modal-backdrop:not(.is-closing) .perm-modal-close');
+    if (activeModalClose) {
+      activeModalClose.click();
+      return;
+    }
+    if (btnVolumeEl && btnVolumeEl.classList.contains('is-active')) {
+      btnVolumeEl.click();
+      return;
+    }
+    if (drawerEl && !drawerEl.classList.contains('hidden') && drawerEl.classList.contains('is-open')) {
+      drawerEl.classList.remove('is-open');
+      drawerEl.classList.add('hidden');
+      return;
+    }
+    const settingsView = document.getElementById('view-settings');
+    if (settingsView && !settingsView.classList.contains('hidden')) {
+      document.getElementById('btn-settings-close')?.click();
+      return;
+    }
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: 'dsh-phone:collapse' }, '*');
+    }
+  });
+
   function syncModeButtons(mode) {
     for (const btn of frameEl.querySelectorAll('.mode-btn[data-mode]')) {
       btn.classList.toggle('is-active', btn.dataset.mode === mode);

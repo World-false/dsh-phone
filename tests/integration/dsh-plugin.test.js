@@ -565,7 +565,7 @@ test('DSH 前端 __ModuleLoader__ 入口契约、40×40 圆按钮贴边、280×4
   let tree = renderOverlay();
   const styleEl = findEl(tree, (n) => n.type === 'style');
   assert.match(styleEl.children[0], /\.dphp-root\{[^}]*width:\s*264px/);
-  assert.match(styleEl.children[0], /\.dphp-fab\{[^}]*left:\s*0;\s*bottom:\s*0;\s*width:\s*40px;\s*height:\s*40px;/);
+  assert.match(styleEl.children[0], /\.dphp-fab\{[^}]*right:\s*0;\s*bottom:\s*0;\s*width:\s*40px;\s*height:\s*40px;/);
   assert.match(styleEl.children[0], /data-center="true"/);
   assert.ok(observedElements.includes(contentEl), 'ResizeObserver 应监听对话内容区');
   assert.ok(observedElements.includes(composerEl), 'ResizeObserver 应监听输入框区域');

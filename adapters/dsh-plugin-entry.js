@@ -1,9 +1,38 @@
+import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createDshHostAdapter } from './dsh-host-adapter.js';
 import { createPhoneRuntime } from '../server/index.js';
 
 export const name = 'dsh-phone';
+
+const BUNDLED_APPS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'apps');
+const BUNDLED_APP_IDS = ['note-book', 'music', 'hongguo'];
+
+async function seedBundledAppsOnce(runtime, dataDir) {
+  const markerPath = path.join(dataDir, '.bundled-apps-seeded');
+  try {
+    await fs.access(markerPath);
+    return;
+  } catch {
+    // 首次启动，继续预装内置样本应用
+  }
+  const existing = await runtime.appManager.listApps();
+  if (existing.length === 0) {
+    for (const appId of BUNDLED_APP_IDS) {
+      const sourcePath = path.join(BUNDLED_APPS_DIR, appId);
+      try {
+        await fs.access(path.join(sourcePath, 'manifest.json'));
+        await runtime.appManager.installApp({ sourcePath });
+      } catch {
+        // 单应用异常不阻断插件启动
+      }
+    }
+  }
+  await fs.mkdir(dataDir, { recursive: true });
+  await fs.writeFile(markerPath, new Date().toISOString() + '\n', 'utf8');
+}
 
 /**
  * 仅强依赖 webServer 以挂载 `/dsh-phone` 前缀路由；
@@ -74,6 +103,10 @@ export async function createDshPluginRuntime(ctx, config = {}) {
       return hostBridgeRef;
     },
   });
+
+  if (config?.seedBundledApps !== false) {
+    await seedBundledAppsOnce(runtime, dataDir);
+  }
 
   const unregisterRoute = ctx.webServer.register({
     kind: 'prefix',

@@ -447,7 +447,7 @@ function main() {
         showBanner('未开启“本地后台服务”权限，当前仅显示本地曲库；点击授权即可在线搜歌听歌。', {
           showAuth: true,
         });
-        if (notifyOnAuth) showToast('需要开启 system.localBackend 权限', true);
+        if (notifyOnAuth) showToast('需要开启「运行自带本地后台程序」权限', true);
       } else {
         showBanner(`在线榜暂时加载失败（${err?.message || '网络波动'}），本地歌曲仍可正常听。`);
       }
@@ -526,7 +526,7 @@ function main() {
     } catch (err) {
       if (isPermissionError(err)) {
         showBanner('未开启“手选单文件读取”权限，暂无法读取硬盘音频。');
-        showToast('需要 files.pickSingle 权限', true);
+        showToast('需要开启「手选单文件读取」权限', true);
       } else {
         showToast(`读取本地音频失败：${err.message}`, true);
       }

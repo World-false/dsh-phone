@@ -19,6 +19,9 @@ window.__ModuleLoader__.load({
     const BASE = '/dsh-phone';
     const COVERED_GAP = 420;
     const FAB_OFFSET = 20;
+    const DEFAULT_BOTTOM = 24;
+    const DOCKED_COMPOSER_MAX_GAP = 120;
+    const PANEL_VIEWPORT_GUARD = 432;
     const MINI_DEFAULT = { width: 280, height: 420 };
     const LARGE_DEFAULT = { width: 430, height: 780 };
     const TABLET_DEFAULT = { width: 900, height: 660 };
@@ -27,7 +30,7 @@ window.__ModuleLoader__.load({
       '.dphp-layer{position:fixed;inset:0;pointer-events:none;z-index:60;font-family:var(--dsw-font-family,system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif)}',
       '.dphp-root{position:fixed;right:12px;bottom:96px;width:264px;height:40px;pointer-events:none;opacity:1;transition:opacity 160ms ease-out}',
       '.dphp-root[data-hidden="true"]{opacity:0;pointer-events:none}',
-      '.dphp-fab{position:absolute;left:0;bottom:0;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;',
+      '.dphp-fab{position:absolute;right:0;bottom:0;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;',
       'pointer-events:auto;cursor:pointer;padding:0;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.16));',
       'background:var(--dsw-alias-bg-layer-1,#ffffff);color:var(--dsw-alias-label-secondary,#475569);',
       'box-shadow:0 2px 8px rgba(0,0,0,0.10);',
@@ -47,7 +50,7 @@ window.__ModuleLoader__.load({
       'background:var(--dsw-alias-bg-layer-1,#ffffff);',
       'box-shadow:0 16px 40px rgba(0,0,0,0.20),0 2px 8px rgba(0,0,0,0.10);',
       'pointer-events:auto;transform-origin:bottom right;',
-      'transition:opacity 160ms ease-out,transform 180ms cubic-bezier(0.23,1,0.32,1),width 180ms cubic-bezier(0.23,1,0.32,1),height 180ms cubic-bezier(0.23,1,0.32,1)}',
+      'transition:opacity 180ms ease-out,transform 220ms cubic-bezier(0.22,1,0.36,1),width 200ms cubic-bezier(0.22,1,0.36,1),height 200ms cubic-bezier(0.22,1,0.36,1)}',
       '.dphp-panel[data-center="true"]{left:50% !important;top:50% !important;right:auto !important;bottom:auto !important;transform-origin:center center;transform:translate(-50%,-50%) scale(1)}',
       '.dphp-panel[data-open="false"]{opacity:0;visibility:hidden;pointer-events:none;transform:translateY(10px) scale(0.96)}',
       '.dphp-panel[data-center="true"][data-open="false"]{transform:translate(-50%,-48%) scale(0.96)}',
@@ -101,6 +104,13 @@ window.__ModuleLoader__.load({
       }
       if (typeof document !== 'undefined' && document.body?.hasAttribute('data-ds-dark-theme')) {
         return 'dark';
+      }
+      try {
+        if (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+          return 'dark';
+        }
+      } catch {
+        // ignore
       }
       return 'light';
     }
@@ -421,8 +431,37 @@ window.__ModuleLoader__.load({
               }));
             }
           };
+          const syncThemeToIframe = () => {
+            try {
+              const target = iframeRef.current?.contentWindow;
+              if (target) {
+                target.postMessage({ type: 'dsh-phone:host-theme', theme: resolveThemeMode(ctx) }, '*');
+              }
+            } catch {
+              // ignore
+            }
+          };
+          const mq = typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+          if (mq && typeof mq.addEventListener === 'function') mq.addEventListener('change', syncThemeToIframe);
+          const offTheme = typeof ctx.on === 'function' ? ctx.on('theme/change', syncThemeToIframe) : null;
+          const iframeEl = iframeRef.current;
+          if (iframeEl && typeof iframeEl.addEventListener === 'function') iframeEl.addEventListener('load', syncThemeToIframe);
+          syncThemeToIframe();
+
+          const onHostKeyDown = (event) => {
+            if (event.key === 'Escape' && openRef.current) {
+              uiStore.set((s) => ({ ...s, open: false }));
+            }
+          };
+          window.addEventListener('keydown', onHostKeyDown);
           window.addEventListener('message', onMessage);
-          return () => window.removeEventListener('message', onMessage);
+          return () => {
+            window.removeEventListener('keydown', onHostKeyDown);
+            window.removeEventListener('message', onMessage);
+            if (mq && typeof mq.removeEventListener === 'function') mq.removeEventListener('change', syncThemeToIframe);
+            if (typeof offTheme === 'function') offTheme();
+            if (iframeEl && typeof iframeEl.removeEventListener === 'function') iframeEl.removeEventListener('load', syncThemeToIframe);
+          };
         }, []);
 
         // 贴紧对话内容区右边界 & 输入框底边上方 20px；右侧栏宽过 420px 时自动淡出隐藏
@@ -432,17 +471,36 @@ window.__ModuleLoader__.load({
           let watchedComposer = null;
           const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => applyPosition()) : null;
 
-          function applyPosition() {
-            const node = rootRef.current;
-            if (!node) return;
-            let content = null;
-            let composer = null;
+          function findVisible(selector, minW, minH) {
             try {
-              content = document.querySelector('[data-conversation-content]');
-              composer = document.querySelector('[data-conversation-region="composer"]');
+              const rawList =
+                typeof document.querySelectorAll === 'function'
+                  ? Array.from(document.querySelectorAll(selector))
+                  : [];
+              if (rawList.length === 0 && typeof document.querySelector === 'function') {
+                const single = document.querySelector(selector);
+                if (single) rawList.push(single);
+              }
+              for (const el of rawList) {
+                if (!el) continue;
+                const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+                if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
+                const rect = el.getBoundingClientRect();
+                if (rect.width > minW && rect.height > minH) return { el, rect };
+              }
             } catch {
               // 使用默认值
             }
+            return null;
+          }
+
+          function applyPosition() {
+            const node = rootRef.current;
+            if (!node) return;
+            const contentHit = findVisible('[data-conversation-content]', 200, 80);
+            const composerHit = findVisible('[data-conversation-region="composer"]', 200, 40);
+            const content = contentHit ? contentHit.el : null;
+            const composer = composerHit ? composerHit.el : null;
             if (observer) {
               if (content !== watchedContent || (watchedContent && watchedContent.isConnected === false)) {
                 if (watchedContent) observer.unobserve(watchedContent);
@@ -457,23 +515,22 @@ window.__ModuleLoader__.load({
             }
 
             let right = 12;
-            let bottom = 96;
+            let bottom = DEFAULT_BOTTOM;
             let hidden = false;
             try {
-              if (content) {
-                const rect = content.getBoundingClientRect();
-                if (rect.width > 200 && rect.height > 80) {
-                  const gap = window.innerWidth - rect.right;
-                  right = Math.max(12, Math.round(gap + 12));
-                  hidden = gap > COVERED_GAP;
+              if (contentHit) {
+                const gap = window.innerWidth - contentHit.rect.right;
+                right = Math.max(12, Math.round(gap + 12));
+                hidden = gap > COVERED_GAP;
+              }
+              if (composerHit) {
+                const composerGap = window.innerHeight - composerHit.rect.bottom;
+                if (composerGap >= 0 && composerGap <= DOCKED_COMPOSER_MAX_GAP) {
+                  bottom = Math.max(16, Math.round(composerGap + FAB_OFFSET));
                 }
               }
-              if (composer) {
-                const rect = composer.getBoundingClientRect();
-                if (rect.height > 40) {
-                  bottom = Math.max(16, Math.round(window.innerHeight - rect.bottom + FAB_OFFSET));
-                }
-              }
+              const maxBottom = Math.max(12, window.innerHeight - PANEL_VIEWPORT_GUARD);
+              bottom = Math.min(bottom, maxBottom);
             } catch {
               // 使用默认值
             }
