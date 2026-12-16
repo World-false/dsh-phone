@@ -12,6 +12,7 @@ export function createDshMockAdapter({ sseBus } = {}) {
     },
     assistantBusy: false,
     inputDraft: '',
+    inputDraftChoice: 'cancel',
     quickButtons: [],
     registeredTools: [],
     currentCharacter: '默认助手',
@@ -101,7 +102,10 @@ export function createDshMockAdapter({ sseBus } = {}) {
       if (typeof text !== 'string') {
         throw createBridgeError('INVALID_PARAMS', 'fillInput 需要提供字符串 text');
       }
-      state.inputDraft = text;
+      const choice = state.inputDraft ? state.inputDraftChoice : 'keep';
+      state.inputDraftChoice = 'cancel';
+      if (choice === 'cancel') return { filled: false, cancelled: true };
+      state.inputDraft = choice === 'append' ? `${state.inputDraft}\n\n${text}` : text;
       emitState({ eventType: 'fillInput', appId: input?.appId || null });
       return { filled: true, text: state.inputDraft };
     },
@@ -366,6 +370,9 @@ export function createDshMockAdapter({ sseBus } = {}) {
     async setPreviewState(patch = {}) {
       if (!patch || typeof patch !== 'object') {
         throw createBridgeError('INVALID_PARAMS', 'setPreviewState 需要对象参数');
+      }
+      if (['append', 'replace', 'cancel'].includes(patch.inputDraftChoice)) {
+        state.inputDraftChoice = patch.inputDraftChoice;
       }
       if (typeof patch.busy === 'boolean') {
         state.assistantBusy = patch.busy;

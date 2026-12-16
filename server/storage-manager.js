@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -11,7 +12,8 @@ import {
 } from './utils/fs-safe.js';
 
 const APP_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
-const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MIGRATION_META_KEY = '__dshPhoneMigrationRevisions';
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype', MIGRATION_META_KEY]);
 
 function createStorageError(code, message, statusCode = 400) {
   const err = new Error(message);
@@ -148,7 +150,7 @@ export function createStorageManager({ dataDir } = {}) {
       throw createStorageError('STORAGE_CORRUPTED', `应用 ${appId} 的存储索引结构损坏，已阻止读取以免覆盖原始数据`, 500);
     }
     for (const [k, v] of Object.entries(raw)) {
-      if (!FORBIDDEN_KEYS.has(k)) {
+      if (k === MIGRATION_META_KEY || !FORBIDDEN_KEYS.has(k)) {
         safeObj[k] = v;
       }
     }
@@ -156,32 +158,62 @@ export function createStorageManager({ dataDir } = {}) {
   }
 
   function listKeys(appId) {
-    return Object.keys(readKvMap(appId));
+    return Object.keys(readKvMap(appId)).filter((key) => key !== MIGRATION_META_KEY);
+  }
+
+  function migrationRevisionFor(map, key) {
+    const revisions = map[MIGRATION_META_KEY];
+    return typeof revisions?.[key] === 'string' ? revisions[key] : '';
+  }
+
+  function getValueWithMigrationRevision(appId, key) {
+    assertKvKey(key);
+    const map = readKvMap(appId);
+    return { value: map[key], migrationRevision: migrationRevisionFor(map, key) };
   }
 
   function getValue(appId, key) {
-    assertKvKey(key);
-    const map = readKvMap(appId);
-    return Object.hasOwn(map, key) ? map[key] : undefined;
+    return getValueWithMigrationRevision(appId, key).value;
   }
 
-  function setValue(appId, key, val) {
+  function assertMigrationRevision(map, key, options) {
+    if (options?.checkMigrationRevision === true &&
+        migrationRevisionFor(map, key) !== (options.expectedMigrationRevision ?? '')) {
+      throw createStorageError('STORAGE_MIGRATED', '数据已在其他窗口迁移，未覆盖磁盘记录。请先导出未保存的修改，再关闭并重开应用。', 409);
+    }
+  }
+
+  function setValue(appId, key, val, options) {
     assertKvKey(key);
     const map = readKvMap(appId);
+    assertMigrationRevision(map, key, options);
     map[key] = val === undefined ? null : val;
     writeJsonAtomic(getKvPath(appId), { ...map });
     return { key, saved: true };
   }
 
-  function removeValue(appId, key) {
+  function removeValue(appId, key, options) {
     assertKvKey(key);
     const map = readKvMap(appId);
+    assertMigrationRevision(map, key, options);
     const existed = Object.hasOwn(map, key);
     if (existed) {
       delete map[key];
       writeJsonAtomic(getKvPath(appId), { ...map });
     }
     return existed;
+  }
+
+  function writeMigratedValues(appId, values, protectedKey = null) {
+    const map = readKvMap(appId);
+    for (const [key, value] of Object.entries(values)) {
+      assertKvKey(key);
+      map[key] = value;
+    }
+    if (protectedKey && Object.hasOwn(values, protectedKey)) {
+      map[MIGRATION_META_KEY] = { ...map[MIGRATION_META_KEY], [protectedKey]: crypto.randomUUID() };
+    }
+    writeJsonAtomic(getKvPath(appId), { ...map });
   }
 
   function listFiles(appId, relDir = '') {
@@ -504,6 +536,8 @@ export function createStorageManager({ dataDir } = {}) {
   return {
     listKeys,
     getValue,
+    getValueWithMigrationRevision,
+    writeMigratedValues,
     setValue,
     removeValue,
     listFiles,

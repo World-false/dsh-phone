@@ -271,12 +271,20 @@ button, input, textarea {
 }
 
 .nb-banner.is-info {
+  flex-wrap: wrap;
+  justify-content: flex-start;
   background: var(--blue-soft);
   color: var(--blue);
   border-radius: var(--radius-sm);
 }
 
+#degrade-hint-text {
+  flex: 1 1 140px;
+  overflow-wrap: anywhere;
+}
+
 .nb-banner-btn {
+  min-height: 32px;
   flex-shrink: 0;
   border: 1px solid currentColor;
   background: transparent;

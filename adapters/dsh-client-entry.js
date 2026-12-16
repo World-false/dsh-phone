@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
 
     const React = require('react');
     const h = React.createElement;
-    const { useEffect, useLayoutEffect, useRef } = React;
+    const { useEffect, useLayoutEffect, useRef, useState } = React;
 
     const BASE = '/dsh-phone';
     const COVERED_GAP = 420;
@@ -46,14 +46,14 @@ window.__ModuleLoader__.load({
       '@keyframes dphp-fab-in{from{opacity:0;transform:scale(0.9) translateY(6px)}to{opacity:1;transform:scale(1) translateY(0)}}',
       '.dphp-backdrop{position:fixed;inset:0;background:rgba(15,23,42,0.32);backdrop-filter:blur(3px);opacity:0;pointer-events:none;transition:opacity 180ms ease-out}',
       '.dphp-backdrop[data-show="true"]{opacity:1;pointer-events:auto}',
-      '.dphp-panel{position:fixed;right:12px;bottom:96px;border-radius:16px;overflow:hidden;',
+      '.dphp-panel{box-sizing:border-box;position:fixed;right:12px;bottom:96px;border-radius:16px;overflow:hidden;',
       'border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.14));',
       'background:var(--dsw-alias-bg-layer-1,#ffffff);',
       'box-shadow:0 18px 46px rgba(0,0,0,0.20),0 2px 8px rgba(0,0,0,0.10);',
       'pointer-events:auto;transform-origin:bottom right;',
       'transition:opacity 180ms ease-out,transform 200ms cubic-bezier(0.22,1,0.36,1),width 180ms cubic-bezier(0.22,1,0.36,1),height 180ms cubic-bezier(0.22,1,0.36,1),left 180ms cubic-bezier(0.22,1,0.36,1),top 180ms cubic-bezier(0.22,1,0.36,1),border-radius 180ms ease}',
       '.dphp-panel[data-center="true"]{left:50% !important;top:50% !important;right:auto !important;bottom:auto !important;transform-origin:center center;transform:translate(-50%,-50%) scale(1)}',
-      '.dphp-panel[data-maximized="true"]{left:0 !important;top:0 !important;right:auto !important;bottom:auto !important;width:100vw !important;height:100vh !important;border-radius:0;border-width:0}',
+      '.dphp-panel[data-maximized="true"]{left:0 !important;top:0 !important;right:auto !important;bottom:auto !important;width:100% !important;height:100% !important;border-radius:0;border-width:0}',
       '.dphp-panel[data-interacting="true"]{transition:none !important}',
       '.dphp-panel[data-resizing="true"] .dphp-iframe{pointer-events:none}',
       '.dphp-panel[data-open="false"]{opacity:0;visibility:hidden;pointer-events:none;transform:translateY(10px) scale(0.96)}',
@@ -69,11 +69,34 @@ window.__ModuleLoader__.load({
       '.dphp-rh[data-dir="sw"]{bottom:-3px;left:-3px;width:12px;height:12px;cursor:nesw-resize}',
       '.dphp-rh[data-dir="se"]{bottom:-3px;right:-3px;width:12px;height:12px;cursor:nwse-resize}',
       '.dphp-panel[data-maximized="true"] .dphp-rh{display:none}',
+      '.dphp-draft-dialog{box-sizing:border-box;width:min(420px,calc(100vw - 24px));max-height:calc(100dvh - 24px);overflow:auto;padding:20px;border-radius:16px;border:1px solid var(--dsw-alias-border-l1,#c7d0e0);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#0f172a);font:14px/1.55 system-ui,sans-serif;box-shadow:0 16px 48px #14203447}',
+      '.dphp-draft-dialog::backdrop{background:#111c3880}',
+      '.dphp-draft-dialog h2{font-size:17px;margin:0 0 8px}',
+      '.dphp-draft-dialog p{margin:0 0 16px}',
+      '.dphp-draft-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}',
+      '.dphp-draft-actions button{padding:8px 11px;min-height:36px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1,#b5c0d2);background:transparent;color:inherit;cursor:pointer}',
+      '.dphp-draft-actions button[data-choice="append"]{background:#2253ba;color:white;border-color:#2253ba}',
+      '.dphp-draft-actions button:focus-visible{outline:2px solid #5d8ffd;outline-offset:2px}',
     ].join('');
 
     function clamp(val, min, max) {
       if (max < min) return min;
       return Math.min(max, Math.max(min, val));
+    }
+
+    function viewportSize() {
+      return { width: Math.max(1, window.innerWidth || 1280), height: Math.max(1, window.innerHeight || 800) };
+    }
+
+    function fitPanelSize(s, viewport = viewportSize()) {
+      const preset = s.mode === 'tablet' ? TABLET_DEFAULT : s.mode === 'large' ? LARGE_DEFAULT : MINI_DEFAULT;
+      const maxW = Math.max(1, viewport.width - 16);
+      const maxH = Math.max(1, viewport.height - 16);
+      return {
+        width: Math.round(clamp(s.width || preset.width, Math.min(maxW, 260), maxW)),
+        height: Math.round(clamp(s.height || preset.height, Math.min(maxH, 360), maxH)),
+        maxW, maxH,
+      };
     }
 
     function inferModeFromWidth(w) {
@@ -147,6 +170,7 @@ window.__ModuleLoader__.load({
       return (typeof navigator !== 'undefined' && navigator.language) || 'zh-CN';
     }
 
+    const composerSessions = new Map();
     function resolveActiveSessionInfo(ctx) {
       let activeSessionId = null;
       let assistantBusy = false;
@@ -154,12 +178,12 @@ window.__ModuleLoader__.load({
         const sessionsSvc = ctx.get('sessions');
         const listSnap = sessionsSvc?.list?.getSnapshot?.();
         const byId = listSnap?.byId || {};
-        for (const row of Object.values(byId)) {
-          if ((row?.retainedBy?.mainView ?? 0) > 0) {
-            activeSessionId = row.id || null;
-            break;
-          }
-        }
+        const visibleIds = [...composerSessions.keys()];
+        const retained = Object.values(byId).filter((row) => (row?.retainedBy?.mainView ?? 0) > 0);
+        const selected = retained.find((row) => visibleIds.includes(row.id));
+        if (selected) activeSessionId = selected.id;
+        else if (visibleIds.length === 1) activeSessionId = visibleIds[0];
+        else if (visibleIds.length === 0 && retained.length === 1) activeSessionId = retained[0].id;
         const uiSessionSvc = ctx.get('uiSession');
         const statusSnap = uiSessionSvc?.sessionStatus?.getSnapshot?.();
         if (activeSessionId && statusSnap && typeof statusSnap.get === 'function') {
@@ -171,81 +195,125 @@ window.__ModuleLoader__.load({
       return { activeSessionId, assistantBusy };
     }
 
-    function fillActiveComposerDom(text) {
-      if (typeof document === 'undefined') return false;
-      const candidates = Array.from(
-        document.querySelectorAll('[contenteditable="true"][role="textbox"], [data-lexical-editor="true"], textarea')
-      ).filter((el) => {
-        if (el.closest('[data-dsh-phone-root="1"]')) return false;
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-      });
-      const target = candidates[candidates.length - 1];
-      if (!target) return false;
-
-      if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
-        const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(target), 'value')?.set;
-        if (setter) setter.call(target, text);
-        else target.value = text;
-        target.dispatchEvent(new Event('input', { bubbles: true }));
-        return true;
-      }
-
-      target.focus();
+    function activeComposer(ctx) {
+      const { activeSessionId } = resolveActiveSessionInfo(ctx);
+      if (!activeSessionId || !composerSessions.has(activeSessionId)) return { error: 'DSH_NO_WORKSPACE' };
       try {
-        document.execCommand('selectAll', false);
-        const inserted = document.execCommand('insertText', false, text);
-        if (inserted) return true;
+        const input = ctx.conversation?.input || ctx.get('conversation')?.input;
+        const binding = (ctx.sessions || ctx.get('sessions'))?.binding?.(activeSessionId);
+        if (binding && typeof input?.requestDraftInitialization === 'function') return { input, binding };
       } catch {
-        // 回退到基础 textContent + input 事件
+        // 不回退到比较模糊的 textarea / contenteditable 查询，避免写入无关输入框。
       }
-      target.textContent = text;
-      target.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
-      return true;
+      return { error: 'DSH_UNAVAILABLE' };
     }
 
-    function tryFillInput(ctx, text) {
-      const value = String(text ?? '');
-      const { activeSessionId } = resolveActiveSessionInfo(ctx);
-      try {
-        const convSvc = ctx.get('conversation');
-        const sessionsSvc = ctx.get('sessions');
-        if (convSvc?.input && sessionsSvc && activeSessionId) {
-          const binding = sessionsSvc.binding?.(activeSessionId);
-          if (binding && typeof convSvc.input.requestDraftInitialization === 'function') {
-            const outcome = convSvc.input.requestDraftInitialization(binding, {
-              prompt: value,
-              whenDraftExists: 'replace',
-            });
-            if (outcome === 'applied') {
-              return { filled: true, method: 'draft-init', text: value };
-            }
-          }
-        }
-      } catch {
-        // 回退到当前会话活动编辑器 DOM 填充（绝不自动提交）
-      }
+    let pendingDraftDialog = null;
 
-      const domOk = fillActiveComposerDom(value);
-      if (domOk) {
-        return { filled: true, method: 'dom-composer', text: value };
+    function chooseDraftConflict() {
+      if (pendingDraftDialog) return Promise.resolve('cancel');
+      return new Promise((resolve) => {
+        const dialog = document.createElement('dialog');
+        dialog.className = 'dphp-draft-dialog';
+        dialog.setAttribute('aria-labelledby', 'dphp-draft-title');
+        const title = document.createElement('h2');
+        title.id = 'dphp-draft-title';
+        title.textContent = '保留未发送的草稿？';
+        const detail = document.createElement('p');
+        detail.textContent = '这个对话已有未发送的内容。你可以把便签追加到末尾、替换原文字，或者保持原样。不会发送消息。';
+        const actions = document.createElement('div');
+        actions.className = 'dphp-draft-actions';
+        const previousFocus = document.activeElement;
+        let timer;
+        function finish(choice) {
+          if (pendingDraftDialog !== dialog) return;
+          pendingDraftDialog = null;
+          clearTimeout(timer);
+          dialog.close();
+          dialog.remove();
+          if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
+          resolve(choice);
+        }
+        for (const [choice, label] of [
+          ['cancel', '取消'], ['replace', '替换原文字'], ['append', '追加到末尾'],
+        ]) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = label;
+          button.dataset.choice = choice;
+          if (choice === 'cancel') button.autofocus = true;
+          button.addEventListener('click', () => finish(choice));
+          actions.appendChild(button);
+        }
+        dialog.append(title, detail, actions);
+        dialog.addEventListener('cancel', (event) => {
+          event.preventDefault();
+          finish('cancel');
+        });
+        dialog.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            finish('cancel');
+          }
+        });
+        pendingDraftDialog = dialog;
+        document.body.appendChild(dialog);
+        try {
+          dialog.showModal();
+          actions.querySelector('[data-choice="cancel"]').focus();
+          timer = setTimeout(() => finish('timeout'), 120000);
+        } catch {
+          finish('cancel');
+        }
+      });
+    }
+
+    async function tryFillInput(ctx, text, acknowledgePhase) {
+      const { input, binding, error } = activeComposer(ctx);
+      if (error) return {
+        error, message: error === 'DSH_NO_WORKSPACE'
+          ? '请先打开一个 DSH 工作区，再将便签内容填入对话框。'
+          : '当前 DSH 输入框暂不可用，请复制便签后手动粘贴。',
+      };
+      const tryDraft = (whenDraftExists) => input.requestDraftInitialization(binding, { prompt: String(text ?? ''), whenDraftExists });
+      const busy = { error: 'DSH_DRAFT_BUSY', message: 'DSH 输入框正在处理另一项操作，原草稿未改动。请稍后重试。' };
+      const initial = tryDraft('keep');
+      if (initial === 'applied') return { filled: true, mode: 'keep' };
+      if (initial !== 'preserved') return busy;
+      const readSnapshot = () => input.for?.(binding.ctx)?.state?.getSnapshot?.();
+      const baseline = readSnapshot();
+      if (!baseline) return { error: 'DSH_UNAVAILABLE', message: '无法安全确认原草稿，请复制便签后手动粘贴。' };
+      if (!await acknowledgePhase('awaiting_draft')) return { cancelled: true };
+      const choice = await chooseDraftConflict();
+      if (choice === 'timeout') return { error: 'AUTHORIZATION_TIMEOUT', message: '草稿确认等待超时，未改动草稿。请重新操作。' };
+      if (choice === 'cancel' || !await acknowledgePhase('executing_draft')) return { cancelled: true };
+      // 确认只作用于同一代会话与同一份草稿，拒绝覆盖确认期间发生的编辑。
+      const current = activeComposer(ctx);
+      const snapshot = current.binding === binding ? readSnapshot() : null;
+      if (!snapshot || snapshot.draftRev !== baseline.draftRev ||
+          JSON.stringify(snapshot.attachmentIds) !== JSON.stringify(baseline.attachmentIds)) {
+        return { error: 'DSH_DRAFT_CHANGED', message: '当前对话或草稿已变更，未执行填入。请重新操作。' };
       }
-      return { filled: false, error: '未找到可用的 DSH 对话输入框' };
+      return tryDraft(choice) === 'applied' ? { filled: true, mode: choice } : busy;
     }
 
     async function postBridge(subPath, payload) {
       try {
-        await fetch(`${BASE}/api/host-bridge/${subPath}`, {
+        const response = await fetch(`${BASE}/api/host-bridge/${subPath}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json; charset=utf-8' },
           body: JSON.stringify(payload || {}),
         });
+        return response.ok ? await response.json() : null;
       } catch {
         // 避免后端未就绪或页面卸载时抛出未捕获异常
+        return null;
       }
     }
 
     function apply(ctx) {
+      const frontendId = globalThis.crypto?.randomUUID?.() || `phone-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const uiStore = createSimpleStore({
         open: false,
         mode: 'mini',
@@ -260,6 +328,7 @@ window.__ModuleLoader__.load({
         interacting: false,
         resizing: false,
         runningCount: 0,
+        composerAvailable: null,
       });
       const quickButtonsStore = createSimpleStore([]);
 
@@ -282,7 +351,12 @@ window.__ModuleLoader__.load({
       }
 
       function pushHostState() {
-        postBridge('state', collectHostState());
+        const state = collectHostState();
+        const available = Boolean(activeComposer(ctx).binding);
+        if (uiStore.getSnapshot().composerAvailable !== available) {
+          uiStore.set((snap) => ({ ...snap, composerAvailable: available }));
+        }
+        postBridge('state', state);
       }
 
       // 1. 监听 DSH 主题、语言与会话运行状态
@@ -323,7 +397,7 @@ window.__ModuleLoader__.load({
       // 2. 建立后端下行指令 SSE 通道
       ctx.effect(() => {
         if (typeof EventSource === 'undefined') return undefined;
-        const es = new EventSource(`${BASE}/api/host-bridge/commands`);
+        const es = new EventSource(`${BASE}/api/host-bridge/commands?clientId=${encodeURIComponent(frontendId)}`);
         es.onopen = () => pushHostState();
 
         const handleCommand = async (rawPayload) => {
@@ -341,12 +415,15 @@ window.__ModuleLoader__.load({
           try {
             let data = null;
             if (action === 'fillInput') {
-              const res = tryFillInput(ctx, payload?.text ?? '');
-              if (!res.filled) {
+              const acknowledgePhase = async (phase) => {
+                const result = await postBridge('result', { commandId, clientId: frontendId, phase });
+                return result?.matched === true;
+              };
+              const res = await tryFillInput(ctx, payload?.text ?? '', acknowledgePhase);
+              if (res.error) {
                 await postBridge('result', {
-                  commandId,
-                  ok: false,
-                  error: { code: 'DSH_UNAVAILABLE', message: res.error },
+                  commandId, clientId: frontendId, ok: false,
+                  error: { code: res.error, message: res.message },
                 });
                 return;
               }
@@ -426,10 +503,11 @@ window.__ModuleLoader__.load({
               return;
             }
 
-            await postBridge('result', { commandId, ok: true, data });
+            await postBridge('result', { commandId, clientId: frontendId, ok: true, data });
           } catch (err) {
             await postBridge('result', {
               commandId,
+              clientId: frontendId,
               ok: false,
               error: { code: 'INTERNAL_ERROR', message: err?.message || '前端桥接执行失败' },
             });
@@ -456,6 +534,7 @@ window.__ModuleLoader__.load({
       // 3. 注入右下角 40×40 圆按钮与可自由拖动/缩放的小手机浮窗（shell.overlay）
       function PhoneOverlay() {
         const ui = useStore(uiStore);
+        const [viewport, setViewport] = useState(viewportSize);
         const rootRef = useRef(null);
         const panelRef = useRef(null);
         const iframeRef = useRef(null);
@@ -475,8 +554,7 @@ window.__ModuleLoader__.load({
               return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
             }
           }
-          const w = snap.width || MINI_DEFAULT.width;
-          const hVal = snap.height || MINI_DEFAULT.height;
+          const { width: w, height: hVal } = fitPanelSize(snap);
           return {
             x: typeof snap.x === 'number' ? snap.x : Math.max(12, vw - w - 16),
             y: typeof snap.y === 'number' ? snap.y : Math.max(12, vh - hVal - 96),
@@ -488,15 +566,13 @@ window.__ModuleLoader__.load({
         function postHostBounds(nextSnap, opts = {}) {
           const target = iframeRef.current?.contentWindow;
           if (!target) return;
-          const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-          const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
           const s = nextSnap || uiStore.getSnapshot();
+          const { maxW, maxH } = fitPanelSize(s);
           try {
             target.postMessage(
               {
                 type: 'dsh-phone:host-bounds',
-                maxW: Math.max(260, vw - 16),
-                maxH: Math.max(360, vh - 16),
+                maxW, maxH,
                 width: s.width,
                 height: s.height,
                 x: s.x,
@@ -527,10 +603,10 @@ window.__ModuleLoader__.load({
                 ? { ...customRestoreRect }
                 : {
                     mode: prev.mode,
-                    width: Math.round(rect.width),
-                    height: Math.round(rect.height),
-                    x: Math.round(rect.x),
-                    y: Math.round(rect.y),
+                    width: prev.width,
+                    height: prev.height,
+                    x: prev.hasUserPosition && Number.isFinite(prev.x) ? prev.x : Math.round(rect.x),
+                    y: prev.hasUserPosition && Number.isFinite(prev.y) ? prev.y : Math.round(rect.y),
                     hasUserPosition: prev.hasUserPosition,
                   },
             }));
@@ -569,18 +645,14 @@ window.__ModuleLoader__.load({
             if (data.type === 'dsh-phone:restore-shell-window') {
               const s = uiStore.getSnapshot();
               if (s.interacting || s.resizing) return;
-              const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-              const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
-              const maxW = Math.max(260, vw - 16);
-              const maxH = Math.max(360, vh - 16);
-              const nextW = typeof data.width === 'number' && data.width > 0 ? Math.round(clamp(data.width, 260, maxW)) : s.width;
-              const nextH = typeof data.height === 'number' && data.height > 0 ? Math.round(clamp(data.height, 360, maxH)) : s.height;
+              const nextW = Number.isFinite(data.width) && data.width > 0 ? Math.round(data.width) : s.width;
+              const nextH = Number.isFinite(data.height) && data.height > 0 ? Math.round(data.height) : s.height;
               const hasUserPos = typeof data.hasUserPosition === 'boolean' ? data.hasUserPosition : s.hasUserPosition;
               const nextX = typeof data.x === 'number' && Number.isFinite(data.x)
-                ? Math.round(clamp(data.x, 0, Math.max(0, vw - nextW)))
+                ? Math.round(data.x)
                 : s.x;
               const nextY = typeof data.y === 'number' && Number.isFinite(data.y)
-                ? Math.round(clamp(data.y, 0, Math.max(0, vh - nextH)))
+                ? Math.round(data.y)
                 : s.y;
               uiStore.set((prev) => ({
                 ...prev,
@@ -607,8 +679,7 @@ window.__ModuleLoader__.load({
               if (snap.maximized) {
                 const r = snap.restoreRect;
                 const vw = window.innerWidth || 1280;
-                const w = clamp(r?.width || MINI_DEFAULT.width, 260, vw - 16);
-                const hVal = clamp(r?.height || MINI_DEFAULT.height, 360, (window.innerHeight || 800) - 16);
+                const { width: w, height: hVal } = fitPanelSize({ ...snap, ...r });
                 const ratioX = typeof data.ratioX === 'number' ? clamp(data.ratioX, 0.15, 0.85) : 0.5;
                 const nx = Math.round(clamp(rect.x + rect.width * ratioX - w * ratioX, 0, Math.max(0, vw - w)));
                 const preDragRect = r
@@ -680,28 +751,18 @@ window.__ModuleLoader__.load({
             }
             if (data.type === 'dsh-phone:set-preset' || data.type === 'dsh-phone:shell-state') {
               uiStore.set((s) => {
-                if (s.interacting || s.resizing) {
-                  return {
-                    ...s,
-                    runningCount: typeof data.runningCount === 'number' ? data.runningCount : s.runningCount,
-                  };
-                }
-                const nextW = typeof data.width === 'number' && data.width > 0 ? Math.round(data.width) : s.width;
-                const nextH = typeof data.height === 'number' && data.height > 0 ? Math.round(data.height) : s.height;
-                const nextMode = data.mode === 'large' || data.mode === 'tablet' ? data.mode : data.mode === 'mini' ? 'mini' : inferModeFromWidth(nextW);
-                const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-                const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
-                return {
-                  ...s,
-                  mode: nextMode,
-                  width: nextW,
-                  height: nextH,
-                  x: s.hasUserPosition && typeof s.x === 'number' ? Math.round(clamp(s.x, 0, Math.max(0, vw - nextW))) : s.x,
-                  y: s.hasUserPosition && typeof s.y === 'number' ? Math.round(clamp(s.y, 0, Math.max(0, vh - nextH))) : s.y,
+                const runningCount = typeof data.runningCount === 'number' ? data.runningCount : s.runningCount;
+                if (s.interacting || s.resizing) return { ...s, runningCount };
+                const base = {
+                  ...s, runningCount,
                   fullscreen: typeof data.fullscreen === 'boolean' ? data.fullscreen : s.fullscreen,
-                  maximized: typeof data.maximized === 'boolean' ? data.maximized : (data.type === 'dsh-phone:set-preset' ? false : s.maximized),
-                  runningCount: typeof data.runningCount === 'number' ? data.runningCount : s.runningCount,
+                  maximized: typeof data.maximized === 'boolean' ? data.maximized : s.maximized,
                 };
+                // shell-state 报告当前显示尺寸，不能用暂时缩小的尺寸覆盖记忆的偏好。
+                if (data.type === 'dsh-phone:shell-state') return base;
+                const width = Number.isFinite(data.width) && data.width > 0 ? Math.round(data.width) : s.width;
+                const height = Number.isFinite(data.height) && data.height > 0 ? Math.round(data.height) : s.height;
+                return { ...base, width, height, mode: ['mini', 'large', 'tablet'].includes(data.mode) ? data.mode : inferModeFromWidth(width) };
               });
               return;
             }
@@ -724,6 +785,7 @@ window.__ModuleLoader__.load({
           const onIframeLoad = () => {
             syncThemeToIframe();
             postHostBounds(uiStore.getSnapshot());
+            postComposerAvailability();
             try {
               iframeRef.current?.contentWindow?.postMessage(
                 { type: 'dsh-phone:shell-visibility', visible: Boolean(openRef.current) },
@@ -825,19 +887,11 @@ window.__ModuleLoader__.load({
             node.style.right = `${right}px`;
             node.style.bottom = `${bottom}px`;
 
-            if (panelRef.current) {
-              if (!snap.hasUserPosition && !snap.maximized) {
-                panelRef.current.style.right = `${right}px`;
-                panelRef.current.style.bottom = `${bottom}px`;
-              } else if (snap.hasUserPosition && !snap.maximized && typeof snap.x === 'number' && typeof snap.y === 'number') {
-                const vw = window.innerWidth || 1280;
-                const vh = window.innerHeight || 800;
-                const clampedX = Math.round(clamp(snap.x, 0, Math.max(0, vw - snap.width)));
-                const clampedY = Math.round(clamp(snap.y, 0, Math.max(0, vh - snap.height)));
-                if (clampedX !== snap.x || clampedY !== snap.y) {
-                  uiStore.set((prev) => ({ ...prev, x: clampedX, y: clampedY }));
-                }
-              }
+            if (panelRef.current && !snap.hasUserPosition && !snap.maximized) {
+              const viewport = viewportSize();
+              const { width, height } = fitPanelSize(snap, viewport);
+              panelRef.current.style.right = `${Math.min(right, Math.max(0, viewport.width - width))}px`;
+              panelRef.current.style.bottom = `${Math.min(bottom, Math.max(0, viewport.height - height))}px`;
             }
 
             if (hidden !== hiddenNow) {
@@ -849,10 +903,16 @@ window.__ModuleLoader__.load({
             }
           }
 
-          applyPosition();
-          window.addEventListener('resize', applyPosition);
+          function handleViewportResize() {
+            const next = viewportSize();
+            setViewport((current) => current.width === next.width && current.height === next.height ? current : next);
+            applyPosition();
+            postHostBounds(uiStore.getSnapshot());
+          }
+          handleViewportResize();
+          window.addEventListener('resize', handleViewportResize);
           return () => {
-            window.removeEventListener('resize', applyPosition);
+            window.removeEventListener('resize', handleViewportResize);
             if (observer) observer.disconnect();
           };
         }, []);
@@ -895,16 +955,16 @@ window.__ModuleLoader__.load({
             let nextW = originW;
             let nextH = originH;
 
-            if (dir.includes('e')) nextW = clamp(originW + dx, 260, vw - originLeft);
+            if (dir.includes('e')) nextW = clamp(originW + dx, Math.min(260, vw - originLeft), vw - originLeft);
             if (dir.includes('w')) {
               const anchorR = originLeft + originW;
-              nextW = clamp(originW - dx, 260, anchorR);
+              nextW = clamp(originW - dx, Math.min(260, anchorR), anchorR);
               nextLeft = anchorR - nextW;
             }
-            if (dir.includes('s')) nextH = clamp(originH + dy, 360, vh - originTop);
+            if (dir.includes('s')) nextH = clamp(originH + dy, Math.min(360, vh - originTop), vh - originTop);
             if (dir.includes('n')) {
               const anchorB = originTop + originH;
-              nextH = clamp(originH - dy, 360, anchorB);
+              nextH = clamp(originH - dy, Math.min(360, anchorB), anchorB);
               nextTop = anchorB - nextH;
             }
 
@@ -934,21 +994,8 @@ window.__ModuleLoader__.load({
         }
 
         const isCentered = !ui.hasUserPosition && !ui.maximized && (ui.mode === 'large' || ui.mode === 'tablet');
-        const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-        const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
-
-        let targetW = MINI_DEFAULT.width;
-        let targetH = MINI_DEFAULT.height;
-        if (ui.mode === 'tablet') {
-          targetW = Math.round(clamp(ui.width || TABLET_DEFAULT.width, 260, Math.max(260, vw - 16)));
-          targetH = Math.round(clamp(ui.height || TABLET_DEFAULT.height, 360, Math.max(360, vh - 16)));
-        } else if (ui.mode === 'large') {
-          targetW = Math.round(clamp(ui.width || LARGE_DEFAULT.width, 260, Math.max(260, vw - 16)));
-          targetH = Math.round(clamp(ui.height || LARGE_DEFAULT.height, 360, Math.max(360, vh - 16)));
-        } else {
-          targetW = Math.round(clamp(ui.width || MINI_DEFAULT.width, 260, Math.max(260, vw - 16)));
-          targetH = Math.round(clamp(ui.height || MINI_DEFAULT.height, 360, Math.max(360, vh - 16)));
-        }
+        const { width: vw, height: vh } = viewport;
+        const { width: targetW, height: targetH } = fitPanelSize(ui, viewport);
 
         const fab = h(
           'button',
@@ -1007,6 +1054,10 @@ window.__ModuleLoader__.load({
           width: `${targetW}px`,
           height: `${targetH}px`,
         };
+        if (!isCentered && !ui.hasUserPosition && !ui.maximized) {
+          panelStyle.right = `min(12px, ${Math.max(0, vw - targetW)}px)`;
+          panelStyle.bottom = `min(24px, ${Math.max(0, vh - targetH)}px)`;
+        }
         if (ui.hasUserPosition && !ui.maximized && typeof ui.x === 'number' && typeof ui.y === 'number') {
           panelStyle.left = `${Math.round(clamp(ui.x, 0, Math.max(0, vw - targetW)))}px`;
           panelStyle.top = `${Math.round(clamp(ui.y, 0, Math.max(0, vh - targetH)))}px`;
@@ -1027,7 +1078,7 @@ window.__ModuleLoader__.load({
             key: 'iframe',
             ref: iframeRef,
             className: 'dphp-iframe',
-            src: `${BASE}/index.html?embedded=1&host=dsh`,
+            src: `${BASE}/index.html?embedded=1&host=dsh&frontendId=${encodeURIComponent(frontendId)}`,
             title: 'DSH 小手机',
             allow: 'microphone; camera; display-capture; geolocation',
           })
@@ -1058,6 +1109,13 @@ window.__ModuleLoader__.load({
           'data-show': ui.open && ui.fullscreen ? 'true' : 'false',
           onClick: () => uiStore.set((s) => ({ ...s, open: false })),
         });
+
+        function postComposerAvailability() {
+          const available = uiStore.getSnapshot().composerAvailable;
+          if (typeof available !== 'boolean') return;
+          iframeRef.current?.contentWindow?.postMessage({ type: 'dsh-phone:composer-availability', available }, '*');
+        }
+        useEffect(postComposerAvailability, [ui.composerAvailable, ui.open]);
 
         useEffect(() => {
           try {
@@ -1096,6 +1154,19 @@ window.__ModuleLoader__.load({
 
       // 4. 注入对话输入框上方的应用快捷按钮槽位（conversation.input.dock）
       function QuickButtonsDock(props) {
+        // 输入区的真实挂载决定写入目标；不以任意可编辑 DOM 或后台会话代替。
+        useLayoutEffect(() => {
+          const id = props?.sessionId;
+          if (!id) return undefined;
+          composerSessions.set(id, (composerSessions.get(id) || 0) + 1);
+          pushHostState();
+          return () => {
+            const remaining = (composerSessions.get(id) || 0) - 1;
+            if (remaining > 0) composerSessions.set(id, remaining);
+            else composerSessions.delete(id);
+            pushHostState();
+          };
+        }, [props?.sessionId]);
         const buttons = useStore(quickButtonsStore);
         if (!buttons || buttons.length === 0) return null;
 
@@ -1161,7 +1232,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    exports.inject = ['slots'];
+    exports.inject = ['slots', 'sessions', 'conversation'];
     exports.apply = apply;
     return module.exports;
   },

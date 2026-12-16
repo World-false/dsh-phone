@@ -75,17 +75,17 @@ export function createWindowManager({
   function getStageSize() {
     const w = stageEl?.clientWidth || window.innerWidth || 1280;
     const h = stageEl?.clientHeight || window.innerHeight || 800;
-    return { stageW: Math.max(state.minWidth, w), stageH: Math.max(state.minHeight, h) };
+    return { stageW: Math.max(1, w), stageH: Math.max(1, h) };
   }
 
   function getViewportBounds() {
     if (hostControlled) {
-      return { maxW: Math.max(state.minWidth, hostBounds.maxW), maxH: Math.max(state.minHeight, hostBounds.maxH) };
+      return { maxW: hostBounds.maxW, maxH: hostBounds.maxH };
     }
     const { stageW, stageH } = getStageSize();
     return {
-      maxW: Math.max(state.minWidth, stageW - EDGE_MARGIN * 2),
-      maxH: Math.max(state.minHeight, stageH - EDGE_MARGIN * 2),
+      maxW: Math.max(1, stageW - EDGE_MARGIN * 2),
+      maxH: Math.max(1, stageH - EDGE_MARGIN * 2),
     };
   }
 
@@ -112,38 +112,30 @@ export function createWindowManager({
     }, 280);
   }
 
-  function clampStandalonePosition() {
+  function standalonePosition(width, height) {
     const { stageW, stageH } = getStageSize();
-    if (state.maximized || state.fullscreen) {
-      return;
-    }
-    if (state.x === null || state.y === null || !state.hasUserPosition) {
-      // 未手动拖动过时，始终温和居中并保证完全可见
-      state.x = Math.round(Math.max(EDGE_MARGIN, (stageW - state.width) / 2));
-      state.y = Math.round(Math.max(EDGE_MARGIN, (stageH - state.height) / 2));
-    }
-    const maxX = Math.max(0, stageW - state.width);
-    const maxY = Math.max(0, stageH - state.height);
-    state.x = Math.round(clamp(state.x, 0, maxX));
-    state.y = Math.round(clamp(state.y, 0, maxY));
+    const x = state.hasUserPosition && state.x !== null ? state.x : (stageW - width) / 2;
+    const y = state.hasUserPosition && state.y !== null ? state.y : (stageH - height) / 2;
+    return {
+      x: Math.round(clamp(x, 0, Math.max(0, stageW - width))),
+      y: Math.round(clamp(y, 0, Math.max(0, stageH - height))),
+    };
   }
 
   function applyGeometry({ silentParent = false } = {}) {
     if (!frameEl) return;
+    const { maxW, maxH } = getViewportBounds();
+    const width = Math.round(clamp(state.width, Math.min(state.minWidth, maxW), maxW));
+    const height = Math.round(clamp(state.height, Math.min(state.minHeight, maxH), maxH));
+    const pos = hostControlled ? state : standalonePosition(width, height);
 
     if (hostControlled) {
-      state.width = Math.round(clamp(state.width, state.minWidth, Math.max(state.minWidth, hostBounds.maxW)));
-      state.height = Math.round(clamp(state.height, state.minHeight, Math.max(state.minHeight, hostBounds.maxH)));
       frameEl.classList.remove('has-window-rect');
       frameEl.style.width = '100%';
       frameEl.style.height = '100%';
       frameEl.style.left = '';
       frameEl.style.top = '';
     } else {
-      const { maxW, maxH } = getViewportBounds();
-      state.width = Math.round(clamp(state.width, state.minWidth, maxW));
-      state.height = Math.round(clamp(state.height, state.minHeight, maxH));
-      clampStandalonePosition();
       frameEl.classList.add('has-window-rect');
       if (state.maximized || state.fullscreen) {
         frameEl.style.left = '0px';
@@ -151,14 +143,16 @@ export function createWindowManager({
         frameEl.style.width = '100%';
         frameEl.style.height = '100%';
       } else {
-        frameEl.style.left = `${state.x}px`;
-        frameEl.style.top = `${state.y}px`;
-        frameEl.style.width = `${state.width}px`;
-        frameEl.style.height = `${state.height}px`;
+        frameEl.style.left = `${pos.x}px`;
+        frameEl.style.top = `${pos.y}px`;
+        frameEl.style.width = `${width}px`;
+        frameEl.style.height = `${height}px`;
       }
     }
 
-    const effectiveMode = inferModeFromWidth(state.width);
+    const effectiveMode = inferModeFromWidth(
+      state.maximized || state.fullscreen ? frameEl.clientWidth || width : width
+    );
     frameEl.classList.toggle('mode-mini', effectiveMode === 'mini');
     frameEl.classList.toggle('mode-large', effectiveMode === 'large');
     frameEl.classList.toggle('mode-tablet', effectiveMode === 'tablet');
@@ -167,10 +161,10 @@ export function createWindowManager({
 
     onResize?.({
       mode: effectiveMode,
-      width: state.width,
-      height: state.height,
-      x: state.x,
-      y: state.y,
+      width,
+      height,
+      x: pos.x,
+      y: pos.y,
       maximized: state.maximized,
       fullscreen: state.fullscreen,
     }, { silentParent });
@@ -474,8 +468,8 @@ export function createWindowManager({
         dir,
         startX: e.clientX,
         startY: e.clientY,
-        startLeft: state.x ?? frameEl.offsetLeft,
-        startTop: state.y ?? frameEl.offsetTop,
+        startLeft: frameEl.offsetLeft,
+        startTop: frameEl.offsetTop,
         startW: frameEl.offsetWidth,
         startH: frameEl.offsetHeight,
       };
@@ -523,8 +517,9 @@ export function createWindowManager({
         try { headerEl?.setPointerCapture?.(e.pointerId); } catch {}
         if (state.maximized) {
           const r = state.restoreRect;
-          const restoredW = clamp(r?.width || WINDOW_PRESETS[state.mode].width, state.minWidth, getViewportBounds().maxW);
-          const restoredH = clamp(r?.height || WINDOW_PRESETS[state.mode].height, state.minHeight, getViewportBounds().maxH);
+          const { maxW, maxH } = getViewportBounds();
+          const restoredW = clamp(r?.width || WINDOW_PRESETS[state.mode].width, Math.min(state.minWidth, maxW), maxW);
+          const restoredH = clamp(r?.height || WINDOW_PRESETS[state.mode].height, Math.min(state.minHeight, maxH), maxH);
           const stageRect = stageEl?.getBoundingClientRect() || { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
           const ratio = clamp((e.clientX - stageRect.left) / Math.max(1, stageRect.width), 0.15, 0.85);
           state.maximized = false;
@@ -541,8 +536,8 @@ export function createWindowManager({
       const dx = e.clientX - activeDrag.startClientX;
       const dy = e.clientY - activeDrag.startClientY;
       const { stageW, stageH } = getStageSize();
-      state.x = Math.round(clamp(activeDrag.startLeft + dx, 0, Math.max(0, stageW - state.width)));
-      state.y = Math.round(clamp(activeDrag.startTop + dy, 0, Math.max(0, stageH - state.height)));
+      state.x = Math.round(clamp(activeDrag.startLeft + dx, 0, Math.max(0, stageW - frameEl.offsetWidth)));
+      state.y = Math.round(clamp(activeDrag.startTop + dy, 0, Math.max(0, stageH - frameEl.offsetHeight)));
       state.hasUserPosition = true;
       activeDrag.nearTopMaximize = e.clientY <= (stageEl?.getBoundingClientRect().top || 0) + 8;
       applyGeometry();
@@ -589,8 +584,8 @@ export function createWindowManager({
         startClientY: e.clientY,
         startScreenX: e.screenX,
         startScreenY: e.screenY,
-        startLeft: state.x ?? frameEl.offsetLeft,
-        startTop: state.y ?? frameEl.offsetTop,
+        startLeft: frameEl.offsetLeft,
+        startTop: frameEl.offsetTop,
         preDragRect,
         moved: false,
         nearTopMaximize: false,

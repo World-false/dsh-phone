@@ -197,6 +197,9 @@ test('集成：安装 -> 缺权限打开 -> 运行时弹窗/拒绝 -> 设置热�
     body: JSON.stringify({ text: '本次允许草稿' })
   });
   assert.equal(fillOnceOk.status, 200);
+  assert.equal((await fillOnceOk.json()).result.cancelled, true, '默认取消不能覆盖已有草稿');
+  const protectedDraft = await (await fetch(`${env.url}/api/preview/dsh-state`)).json();
+  assert.equal(protectedDraft.state.inputDraft, '热开关生效后的草稿');
 
   const fillOnceAgain = await fetch(`${env.url}/api/apps/lifecycle-demo/dsh/fillInput`, {
     method: 'POST',
@@ -255,7 +258,7 @@ test('集成：安装 -> 缺权限打开 -> 运行时弹窗/拒绝 -> 设置热�
   assert.ok(nbBundledBefore);
   assert.equal(nbBundledBefore.installed, true);
   assert.equal(nbBundledBefore.installedVersion, '1.2.1');
-  assert.equal(nbBundledBefore.bundledVersion, '1.2.2');
+  assert.ok(nbBundledBefore.bundledVersion, '应报告当前包内自带的应用版本');
   assert.equal(nbBundledBefore.hasUpdate, true);
   assert.equal(musicBundled.installed, false);
   assert.equal(musicBundled.hasUpdate, false);
@@ -264,7 +267,7 @@ test('集成：安装 -> 缺权限打开 -> 运行时弹窗/拒绝 -> 设置热�
   assert.equal(upgRes.status, 200);
   const bundledAfter = await (await fetch(`${env.url}/api/apps/bundled`)).json();
   const nbBundledAfter = bundledAfter.apps.find((b) => b.id === 'note-book');
-  assert.equal(nbBundledAfter.installedVersion, '1.2.2');
+  assert.equal(nbBundledAfter.installedVersion, nbBundledBefore.bundledVersion);
   assert.equal(nbBundledAfter.hasUpdate, false);
   const keptNotes = await (await fetch(`${env.url}/api/apps/note-book/storage/notes_v1`)).json();
   assert.equal(keptNotes.value.notes[0].id, 'keep-1');

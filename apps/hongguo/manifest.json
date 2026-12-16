@@ -1,7 +1,7 @@
 {
   "id": "hongguo",
   "name": "红果",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "在线短剧播放器，支持双片源自动切换、搜剧、换一批、选集自动连播、续播历史与助手完成任务时自动暂停。",
   "category": "media",
   "entry": "index.html",

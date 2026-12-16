@@ -52,6 +52,11 @@
       resumePlay: '继续看',
       resumedAt: (t) => `从 ${t} 继续播放`,
       switchedSource: (name) => `已切换到「${name}」片源`,
+      onlineIntro: '可以先看本地观看记录。加载在线短剧、搜索或续播时，才会请求运行本地片源服务。',
+      loadOnline: '加载在线短剧',
+      submitSearch: '搜索',
+      searchReady: '按回车或点击搜索按钮开始。',
+      waitExpired: '等待授权超时，未加载内容。请重新点击后再试。',
       hostDenied: '需要先授权“运行应用自带本地后台服务”权限，才能加载在线短剧与视频流。',
       hostSilentDenied: '本地后台权限已被设为拒绝且关闭继续弹窗，请点小手机底部“设置 → 红果”打开。',
       noSdk: '请在 DSH 小手机中打开红果',
@@ -94,6 +99,11 @@
       resumePlay: 'Resume',
       resumedAt: (t) => `Resumed at ${t}`,
       switchedSource: (name) => `Switched to ${name}`,
+      onlineIntro: 'You can browse local history first. Loading, searching or resuming a drama may ask to start the local source service.',
+      loadOnline: 'Load dramas',
+      submitSearch: 'Search',
+      searchReady: 'Press Enter or select Search to begin.',
+      waitExpired: 'Permission confirmation timed out. Tap to try again.',
       hostDenied: 'Please allow local backend permission to load dramas and video streams.',
       hostSilentDenied: 'Local backend permission is denied. Enable it in Phone Settings.',
       noSdk: 'Please open Hongguo inside DSH Phone.',
@@ -160,7 +170,6 @@
   }
 
   let t = DICT.zh;
-  let searchTimer = 0;
   let toastTimer = 0;
   let idleTimer = 0;
   let agentTimer = 0;
@@ -173,6 +182,7 @@
   let activePlayToken = 0;
   let activeSeriesToken = 0;
   let activeSearchToken = 0;
+  let activeFeedToken = 0;
 
   const video = el('video', { class: 'hg-video', playsinline: 'true', preload: 'metadata' });
   try {
@@ -345,17 +355,23 @@
   }
 
   async function loadFeed(force = false) {
+    if (state.feedStatus === 'loading') return;
+    const token = ++activeFeedToken;
     state.feedStatus = 'loading';
     state.feedNeedsAuth = false;
     state.feedError = '';
     render();
     try {
       const data = await callBackend('feed', { source: state.source, force });
+      if (token !== activeFeedToken) return;
       state.feedItems = Array.isArray(data.items) ? data.items : [];
       state.feedStatus = 'ready';
     } catch (error) {
+      if (token !== activeFeedToken) return;
       state.feedStatus = 'error';
-      if (isAuthError(error)) {
+      if (error?.code === 'AUTHORIZATION_TIMEOUT') {
+        state.feedError = t.waitExpired;
+      } else if (isAuthError(error)) {
         state.feedNeedsAuth = true;
         state.feedError = error?.code === 'USER_REJECTED_SILENT' ? t.hostSilentDenied : t.hostDenied;
       } else {
@@ -397,7 +413,8 @@
     } catch (error) {
       if (token !== activeSearchToken) return;
       state.searchStatus = 'error';
-      state.searchError = isAuthError(error) ? t.hostDenied : error?.message || String(error);
+      state.searchError = error?.code === 'AUTHORIZATION_TIMEOUT' ? t.waitExpired :
+        isAuthError(error) ? t.hostDenied : error?.message || String(error);
     }
     renderBodyOnly();
   }
@@ -424,14 +441,19 @@
     state.source = state.source === 'hghub' ? 'hongguo' : 'hghub';
     state.storageData.source = state.source;
     scheduleStorageFlush();
+    activeFeedToken += 1;
+    activeSearchToken += 1;
     state.feedPage = 0;
+    state.feedStatus = 'idle';
+    state.feedItems = [];
+    state.feedNeedsAuth = false;
     state.query = '';
     state.showHistory = false;
     state.searchItems = [];
     state.searchStatus = 'idle';
     const label = state.source === 'hghub' ? t.sourceHghub : t.sourceHongguo;
     showToast(t.switchedSource(label));
-    void loadFeed(false);
+    render();
   }
 
   function stopVideoElement() {
@@ -906,7 +928,6 @@
         class: 'hg-search-form',
         onSubmit: (event) => {
           event.preventDefault();
-          window.clearTimeout(searchTimer);
           if (state.query.trim()) void runSearch(state.query.trim(), false);
         },
       },
@@ -918,29 +939,19 @@
           placeholder: t.searchPlaceholder,
           onInput: (event) => {
             state.query = event.target.value;
-            window.clearTimeout(searchTimer);
-            const next = state.query.trim();
-            if (!next) {
-              state.searchStatus = 'idle';
-              state.searchItems = [];
-              renderBodyOnly();
-              return;
-            }
-            searchTimer = window.setTimeout(() => void runSearch(next, false), 420);
+            activeSearchToken += 1;
+            state.searchStatus = 'idle';
+            state.searchItems = [];
+            state.searchHasMore = false;
+            renderBodyOnly();
           },
         }),
-        keyword
-          ? el('button', {
-              type: 'button',
-              class: 'hg-search-clear',
-              onClick: () => {
-                state.query = '';
-                state.searchStatus = 'idle';
-                state.searchItems = [];
-                render();
-              },
-            }, icon('close', 12))
-          : null,
+        el('button', {
+          type: 'submit',
+          class: 'hg-search-clear',
+          title: t.submitSearch,
+          'aria-label': t.submitSearch,
+        }, icon('search', 13)),
       ],
     );
 
@@ -988,6 +999,10 @@
     clearChildren(body);
     const keyword = state.query.trim();
     if (keyword) {
+      if (state.searchStatus === 'idle') {
+        body.appendChild(el('div', { class: 'hg-center-note', text: t.searchReady }));
+        return;
+      }
       if (state.searchStatus === 'loading' && state.searchItems.length === 0) {
         body.appendChild(el('div', { class: 'hg-center-note', text: t.loadingSearch }));
         return;
@@ -1013,6 +1028,16 @@
       return;
     }
 
+    if (state.feedStatus === 'idle') {
+      body.appendChild(el('div', { class: 'hg-center-note' }, [
+        el('span', { text: t.onlineIntro }),
+        el('button', {
+          type: 'button', class: 'hg-btn hg-btn-primary',
+          text: t.loadOnline, onClick: () => void loadFeed(false),
+        }),
+      ]));
+      return;
+    }
     if (state.feedStatus === 'loading' && state.feedItems.length === 0) {
       body.appendChild(el('div', { class: 'hg-center-note', text: t.loadingFeed }));
       return;
@@ -1128,6 +1153,8 @@
           el('button', {
             type: 'button',
             class: 'hg-icon-btn',
+            title: t.close,
+            'aria-label': t.close,
             onClick: () => {
               state.showHistory = false;
               render();
@@ -1385,9 +1412,6 @@
   });
 
   sdk.events?.on?.('permissionChanged', ({ permissionId, state: permState }) => {
-    if (permissionId === 'system.localBackend' && permState === 'allow' && state.feedNeedsAuth) {
-      void loadFeed(true);
-    }
     if (permissionId === 'dsh.readStatus' && permState === 'allow') {
       state.assistantBlocked = false;
     } else if (permissionId === 'dsh.readStatus' && permState !== 'allow') {
@@ -1463,7 +1487,6 @@
 
   window.addEventListener('pagehide', () => {
     window.clearInterval(agentTimer);
-    window.clearTimeout(searchTimer);
     window.clearTimeout(idleTimer);
     if (state.series && state.currentEp) void saveProgress(state.series, state.currentEp, video.currentTime, true);
   });
@@ -1547,6 +1570,7 @@
   }
 
   async function boot() {
+    render();
     const appRes = await withTimeoutResult(sdk.device?.getAppearance?.(), 2500);
     if (appRes.ok && appRes.value) {
       if (appRes.value.theme) applyTheme(appRes.value.theme);
@@ -1554,7 +1578,7 @@
     }
     await sdk.audio?.syncVolume?.().catch(() => {});
     await loadStorageFromDisk();
-    await loadFeed(false);
+    render();
     sdk.lifecycle?.notifyReady?.();
   }
 

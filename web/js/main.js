@@ -48,6 +48,8 @@ async function bootstrap() {
   const searchParams = new URLSearchParams(window.location.search);
   const isEmbedded = searchParams.get('embedded') === '1';
   const isDshHost = searchParams.get('host') === 'dsh';
+  const dshFrontendId = isDshHost ? searchParams.get('frontendId') : null;
+  let dshComposerAvailable = null;
 
   const stageEl = document.getElementById('phone-stage');
   const frameEl = document.getElementById('phone-frame');
@@ -184,6 +186,11 @@ async function bootstrap() {
 
   window.addEventListener('message', (event) => {
     const data = event?.data;
+    if (isDshHost && event.source === window.parent && data?.type === 'dsh-phone:composer-availability' &&
+        typeof data.available === 'boolean') {
+      dshComposerAvailable = data.available;
+      return;
+    }
     if (data && data.type === 'dsh-phone:host-theme' && (data.theme === 'dark' || data.theme === 'light')) {
       config.theme = data.theme;
       applyTheme(data.theme);
@@ -635,6 +642,8 @@ async function bootstrap() {
   }
 
   const rpcHandlers = {
+    getDshComposerAvailability: () => dshComposerAvailable,
+    getDshFrontendId: () => dshFrontendId,
     setTitle(appId, { title } = {}) {
       taskManager.setAppTitle(appId, title);
       return { title };
@@ -1125,6 +1134,9 @@ async function bootstrap() {
     onOpenApp(appId) {
       openApp(appId);
     },
+    withMigrationAppsClosed(appIds, run) {
+      return taskManager.withMigrationAppsClosed(appIds, run);
+    },
     async onBeforeBackup(kind) {
       if (kind === 'import') {
         const clearRes = await taskManager.clearAllTasks({ reason: 'backup-import' });
@@ -1366,6 +1378,9 @@ async function bootstrap() {
       await refreshAllData();
       if (currentView === 'desktop') desktop.render();
       if (currentView === 'settings') renderSettings();
+    } else if (eventName === 'migration.completed' && Array.isArray(payload?.appIds)) {
+      const hasOldWindow = payload.appIds.some((appId) => taskManager.getTask(appId));
+      if (hasOldWindow) showToast('其他窗口已迁移数据。请先导出此窗未保存的内容，再关闭并重新打开应用。', true);
     } else if (eventName === 'backup.imported') {
       await taskManager.clearAllTasks({ skipFlush: true });
       pipPlayer.close();

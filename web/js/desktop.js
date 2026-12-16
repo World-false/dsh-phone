@@ -3,6 +3,7 @@
  */
 
 import { applyIcon, createIconEl, iconSvg } from './icons.js';
+import { mountAccessibleDialog } from './permission-ui.js';
 
 const CATEGORY_LABELS = {
   all: '全部',
@@ -80,38 +81,26 @@ export function createDesktop({
     }
   }
 
-  function showModal(renderBody) {
-    const backdrop = document.createElement('div');
+  function showModal(renderBody, { folder = null } = {}) {
+    const backdrop = document.createElement('dialog');
     backdrop.className = 'shell-modal-backdrop';
     const modal = document.createElement('div');
     modal.className = 'shell-modal';
     backdrop.appendChild(modal);
-    document.body.appendChild(backdrop);
 
-    let closed = false;
     const close = () => {
-      if (closed) return;
-      closed = true;
-      backdrop.classList.add('is-closing');
-      let removed = false;
-      const cleanup = () => {
-        if (removed) return;
-        removed = true;
-        backdrop.remove();
-      };
-      backdrop.addEventListener(
-        'transitionend',
-        (ev) => {
-          if (ev.target === backdrop) cleanup();
-        },
-        { once: true }
-      );
-      setTimeout(cleanup, 260);
+      if (folder) openFolderId = null;
+      unmount();
     };
+    renderBody(modal, close);
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) close();
     });
-    renderBody(modal, close);
+    const unmount = mountAccessibleDialog(backdrop, {
+      label: modal.querySelector('h3')?.textContent || folder?.name || '应用管理',
+      initialFocus: modal.querySelector('.desktop-item-launch, [data-act="cancel"], [data-act="close"]'),
+      onCancel: close,
+    });
   }
 
   async function inspectAndPromptFile(file) {
@@ -151,6 +140,7 @@ export function createDesktop({
           <button type="button" class="btn-secondary btn-sm" data-preset="apps/music">音乐</button>
           <button type="button" class="btn-secondary btn-sm" data-preset="apps/hongguo">红果</button>
         </div>
+        <div role="alert" class="shell-modal-error"></div>
         <div class="shell-modal-actions">
           <button type="button" class="btn-secondary" data-act="cancel">取消</button>
           <button type="button" class="btn-primary" data-act="next">检查并查看权限</button>
@@ -168,36 +158,35 @@ export function createDesktop({
       modal.querySelector('[data-act="cancel"]').addEventListener('click', close);
       modal.querySelector('[data-act="next"]').addEventListener('click', async () => {
         const nextBtn = modal.querySelector('[data-act="next"]');
+        // 原生模态层会盖住外壳的 toast；把错误直接显示在可操作区域内。
+        const errorEl = modal.querySelector('[role="alert"]');
+        errorEl.textContent = '';
+        const file = zipInput.files?.[0];
+        const sourcePath = pathInput.value.trim();
+        if (file && !/\.(dshphone|zip)$/i.test(String(file.name || ''))) {
+          errorEl.textContent = '仅支持安装 .dshphone 或 .zip 格式的应用包';
+          return;
+        }
+        if (!file && !sourcePath) {
+          errorEl.textContent = '请先选择一个应用包文件，或填写应用目录路径';
+          return;
+        }
         nextBtn.disabled = true;
         nextBtn.textContent = '正在体检...';
         try {
-          let sourcePayload = null;
-          const file = zipInput.files?.[0];
-          if (file) {
-            if (!/\.(dshphone|zip)$/i.test(String(file.name || ''))) {
-              showToast?.('仅支持安装 .dshphone 或 .zip 格式的应用包', true);
-              nextBtn.disabled = false;
-              nextBtn.textContent = '检查并查看权限';
-              return;
-            }
-            const buf = await file.arrayBuffer();
-            sourcePayload = { zipBase64: arrayBufferToBase64(buf) };
-          } else if (pathInput.value.trim()) {
-            sourcePayload = { sourcePath: pathInput.value.trim() };
-          } else {
-            showToast?.('请先选择一个应用包文件，或填写应用目录路径', true);
-            nextBtn.disabled = false;
-            nextBtn.textContent = '检查并查看权限';
-            return;
-          }
-
+          const sourcePayload = file
+            ? { zipBase64: arrayBufferToBase64(await file.arrayBuffer()) }
+            : { sourcePath };
+          if (!modal.isConnected) return;
           const inspectResult = await api.inspectAppPackage(sourcePayload);
+          if (!modal.isConnected) return;
           close();
           onInstallRequested?.(inspectResult, sourcePayload);
         } catch (err) {
-          showToast?.(err.message || '应用体检失败', true);
+          errorEl.textContent = err.message || '应用体检失败';
           nextBtn.disabled = false;
           nextBtn.textContent = '检查并查看权限';
+          nextBtn.focus();
         }
       });
     });
@@ -259,7 +248,7 @@ export function createDesktop({
     });
   }
 
-  function openAppActionModal(app) {
+  function openAppActionModal(app, closeFolder) {
     const layout = structuredClone(getLayout?.() || { order: [], folders: [], categories: {}, recentApps: [] });
     showModal((modal, close) => {
       modal.innerHTML = `
@@ -306,10 +295,12 @@ export function createDesktop({
       modal.querySelector('[data-act="cancel"]').addEventListener('click', close);
       modal.querySelector('[data-act="open"]').addEventListener('click', () => {
         close();
+        closeFolder?.();
         onOpenApp?.(app.id);
       });
       modal.querySelector('[data-act="uninstall"]').addEventListener('click', () => {
         close();
+        closeFolder?.();
         onUninstallApp?.(app);
       });
     });
@@ -349,7 +340,7 @@ export function createDesktop({
         grid.innerHTML = '<div class="desktop-empty">文件夹内暂无应用</div>';
       } else {
         for (const app of folderApps) {
-          const item = createAppTile(app);
+          const item = createAppTile(app, close);
           item.addEventListener('click', () => {
             close();
             onOpenApp?.(app.id);
@@ -367,14 +358,21 @@ export function createDesktop({
         render();
       });
 
-      modal.querySelector('[data-act="close"]').addEventListener('click', () => {
-        openFolderId = null;
-        close();
-      });
-    });
+      modal.querySelector('[data-act="close"]').addEventListener('click', close);
+    }, { folder });
   }
 
-  function createAppTile(app) {
+  // 启动按钮与管理按钮并列，避免按钮嵌套。Enter/空格由浏览器原生处理。
+  function createLauncher(icon, label, name) {
+    const launch = document.createElement('button');
+    launch.type = 'button';
+    launch.className = 'desktop-item-launch';
+    launch.setAttribute('aria-label', name);
+    launch.append(icon, label);
+    return launch;
+  }
+
+  function createAppTile(app, closeFolder) {
     const runningMap = new Map((getRunningTasks?.() || []).map((t) => [t.appId, t]));
     const running = runningMap.get(app.id);
 
@@ -382,7 +380,7 @@ export function createDesktop({
     tile.className = 'desktop-item';
     tile.title = app.manifest?.description || app.manifest?.name || app.id;
 
-    const iconBox = document.createElement('div');
+    const iconBox = document.createElement('span');
     iconBox.className = 'app-icon-box';
     iconBox.appendChild(renderIconContent(app));
 
@@ -408,14 +406,15 @@ export function createDesktop({
     menuBtn.setAttribute('aria-label', `管理 ${app.manifest?.name || app.id}`);
     menuBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      openAppActionModal(app);
+      openAppActionModal(app, closeFolder);
     });
 
-    const label = document.createElement('div');
+    const label = document.createElement('span');
     label.className = 'desktop-item-label';
     label.textContent = app.manifest?.name || app.id;
 
-    tile.append(iconBox, menuBtn, label);
+    menuBtn.setAttribute('aria-haspopup', 'dialog');
+    tile.append(createLauncher(iconBox, label, `打开 ${label.textContent}`), menuBtn);
     return tile;
   }
 
@@ -423,11 +422,11 @@ export function createDesktop({
     const tile = document.createElement('div');
     tile.className = 'desktop-item';
 
-    const iconBox = document.createElement('div');
+    const iconBox = document.createElement('span');
     iconBox.className = 'app-icon-box folder-icon-box';
     const previewApps = folder.appIds.map((id) => appMap.get(id)).filter(Boolean).slice(0, 4);
     for (let i = 0; i < 4; i += 1) {
-      const cell = document.createElement('div');
+      const cell = document.createElement('span');
       cell.className = 'folder-mini-cell';
       if (previewApps[i]) {
         cell.textContent = (previewApps[i].manifest?.name || previewApps[i].id).slice(0, 1);
@@ -435,11 +434,13 @@ export function createDesktop({
       iconBox.appendChild(cell);
     }
 
-    const label = document.createElement('div');
+    const label = document.createElement('span');
     label.className = 'desktop-item-label';
     label.textContent = folder.name;
 
-    tile.append(iconBox, label);
+    const launch = createLauncher(iconBox, label, `打开文件夹 ${folder.name}`);
+    launch.setAttribute('aria-haspopup', 'dialog');
+    tile.append(launch);
     tile.addEventListener('click', () => openFolderModal(folder));
     return tile;
   }

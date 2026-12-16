@@ -507,7 +507,7 @@ test('DSH 前端 __ModuleLoader__ 入口契约、40×40 圆按钮贴边、280×4
     throw new Error(`Unexpected require: ${id}`);
   });
 
-  assert.deepEqual(Array.from(exportsObj.inject), ['slots']);
+  assert.deepEqual(Array.from(exportsObj.inject), ['slots', 'sessions', 'conversation']);
   const disposeList = [];
   const slotsService = {
     register(meta, Component) {
@@ -592,7 +592,11 @@ test('DSH 前端 __ModuleLoader__ 入口契约、40×40 圆按钮贴边、280×4
   assert.equal(panel.props.style.width, '280px');
   assert.equal(panel.props.style.height, '420px');
   assert.equal(backdrop.props['data-show'], 'false');
-  assert.equal(iframe.props.src, '/dsh-phone/index.html?embedded=1&host=dsh');
+  const iframeUrl = new URL(iframe.props.src, 'http://localhost');
+  assert.equal(iframeUrl.pathname, '/dsh-phone/index.html');
+  assert.equal(iframeUrl.searchParams.get('embedded'), '1');
+  assert.equal(iframeUrl.searchParams.get('host'), 'dsh');
+  assert.ok(iframeUrl.searchParams.get('frontendId'), '专属页面 ID 确保草稿只填入一个标签页');
 
   // Click fab -> opens panel & hides fab
   fab.props.onClick();
@@ -603,7 +607,7 @@ test('DSH 前端 __ModuleLoader__ 入口契约、40×40 圆按钮贴边、280×4
   assert.equal(panel.props['data-open'], 'true');
 
   // Switch to large -> centered without blocking backdrop so DSH chat stays clickable
-  dispatchMsg({ type: 'dsh-phone:shell-state', mode: 'large', width: 430, height: 780, runningCount: 1 });
+  dispatchMsg({ type: 'dsh-phone:set-preset', mode: 'large', width: 430, height: 780, runningCount: 1 });
   tree = renderOverlay();
   panel = findEl(tree, (n) => n.props?.className === 'dphp-panel');
   backdrop = findEl(tree, (n) => n.props?.className === 'dphp-backdrop');
@@ -632,7 +636,7 @@ test('DSH 前端 __ModuleLoader__ 入口契约、40×40 圆按钮贴边、280×4
   tree = renderOverlay();
   backdrop = findEl(tree, (n) => n.props?.className === 'dphp-backdrop');
   assert.equal(backdrop.props['data-show'], 'true');
-  dispatchMsg({ type: 'dsh-phone:shell-state', mode: 'tablet', width: 900, height: 660, fullscreen: false });
+  dispatchMsg({ type: 'dsh-phone:set-preset', mode: 'tablet', width: 900, height: 660, fullscreen: false });
   tree = renderOverlay();
   panel = findEl(tree, (n) => n.props?.className === 'dphp-panel');
   assert.equal(panel.props['data-size'], 'tablet');

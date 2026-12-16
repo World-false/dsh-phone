@@ -159,6 +159,7 @@ function main() {
     btnShareApp: document.getElementById('btn-share-app'),
     degradeHint: document.getElementById('degrade-hint'),
     degradeHintText: document.getElementById('degrade-hint-text'),
+    btnCopyHint: document.getElementById('btn-copy-hint'),
     btnCloseHint: document.getElementById('btn-close-hint'),
     modalBackdrop: document.getElementById('modal-backdrop'),
     modalBox: document.getElementById('modal-box'),
@@ -201,12 +202,16 @@ function main() {
     setTimeout(() => item.remove(), action ? 4600 : 2600);
   }
 
-  function showDegradeHint(text) {
+  let hintCopyText = null;
+  function showDegradeHint(text, copyText = null) {
+    hintCopyText = copyText;
     els.degradeHintText.textContent = text;
+    els.btnCopyHint.classList.toggle('hidden', typeof copyText !== 'string');
     els.degradeHint.classList.remove('hidden');
   }
 
   function hideDegradeHint() {
+    hintCopyText = null;
     els.degradeHint.classList.add('hidden');
   }
 
@@ -692,7 +697,10 @@ function main() {
   async function handleCopyNote() {
     const note = getSelectedNote();
     if (!note) return;
-    const text = getFormattedNoteText(note);
+    return copyNoteText(getFormattedNoteText(note));
+  }
+
+  async function copyNoteText(text) {
     try {
       await sdk.clipboard.writeText(text);
       hideDegradeHint();
@@ -706,20 +714,36 @@ function main() {
     }
   }
 
+  let fillPending = false;
   async function handleFillDsh() {
     const note = getSelectedNote();
-    if (!note) return;
+    if (!note || fillPending) return;
     const text = getFormattedNoteText(note);
+    fillPending = true;
+    els.btnFillDsh.setAttribute('aria-busy', 'true');
     try {
-      await sdk.dsh.fillInput(text);
+      const result = await sdk.dsh.fillInput(text);
       hideDegradeHint();
-      showToast('已填入 DSH 输入框（未发送，请自行确认）');
+      if (result?.cancelled || result?.filled === false) {
+        showToast('已取消填入，原草稿未改动');
+      } else {
+        showToast('已填入 DSH 输入框（未发送，请自行确认）');
+      }
     } catch (err) {
-      handlePermissionDegrade(
-        '填入 DSH 输入框',
-        err,
-        '可在设置页开启 dsh.fillInput，或先点击“复制”后手动粘贴。'
-      );
+      if (err?.code === 'DSH_NO_WORKSPACE') {
+        showDegradeHint('请先打开一个 DSH 工作区。也可以复制便签，然后手动粘贴。', text);
+      } else if (['DSH_UNAVAILABLE', 'DSH_DRAFT_CHANGED', 'DSH_DRAFT_BUSY', 'AUTHORIZATION_TIMEOUT'].includes(err?.code)) {
+        showDegradeHint(err.message || '未能安全填入，可以复制后手动粘贴。', text);
+      } else {
+        handlePermissionDegrade(
+          '填入 DSH 输入框',
+          err,
+          '可在设置页开启 dsh.fillInput，或先点击“复制”后手动粘贴。'
+        );
+      }
+    } finally {
+      fillPending = false;
+      els.btnFillDsh.removeAttribute('aria-busy');
     }
   }
 
@@ -1020,6 +1044,9 @@ function main() {
 
     els.btnDeleteNote.addEventListener('click', deleteSelectedNote);
     els.btnCopyNote.addEventListener('click', handleCopyNote);
+    els.btnCopyHint.addEventListener('click', () => {
+      if (typeof hintCopyText === 'string') void copyNoteText(hintCopyText);
+    });
     els.btnFillDsh.addEventListener('click', handleFillDsh);
     els.btnExportNote.addEventListener('click', handleExportNote);
     els.btnShareApp.addEventListener('click', handleShareToApp);

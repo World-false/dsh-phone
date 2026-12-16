@@ -42,6 +42,7 @@ export function createTaskManager({
 } = {}) {
   const tasks = new Map(); // appId -> taskRecord
   const pendingAppData = new Map(); // targetAppId -> Array<{ fromAppId, data, ts }>
+  const migrationLocks = new Set();
   const pendingReopen = new Map(); // appId -> options queued while closing
   let activeAppId = null;
   let drawerOpen = false;
@@ -86,7 +87,7 @@ export function createTaskManager({
   function enforceBackgroundLimit() {
     const cfg = getConfig?.() || {};
     const maxBg = Math.max(0, Number.isInteger(cfg.maxBackgroundApps) ? cfg.maxBackgroundApps : 3);
-    const bgTasks = Array.from(tasks.values()).filter((t) => t.appId !== activeAppId);
+    const bgTasks = Array.from(tasks.values()).filter((t) => t.appId !== activeAppId && !migrationLocks.has(t.appId));
     if (bgTasks.length <= maxBg) return;
 
     // 优先保留正在出声的应用，其次保留明确开启后台保活的应用，再按 LRU 淘汰最久未用的
@@ -235,6 +236,10 @@ export function createTaskManager({
   }
 
   function openApp(appId, { background = false, payload, quickAction = null } = {}) {
+    if (migrationLocks.has(appId)) {
+      if (!background) onFlushWarning?.(appId, { error: '正在迁移数据，请迁完后重新打开' });
+      return null;
+    }
     const app = getAppById?.(appId);
     if (!app) return null;
 
@@ -315,7 +320,7 @@ export function createTaskManager({
     }
   }
 
-  async function closeApp(appId, { skipFlush = false, force = false, reason = 'close' } = {}) {
+  async function closeApp(appId, { skipFlush = false, force = false, reason = 'close', protectUnsaved = false } = {}) {
     const task = tasks.get(appId);
     if (!task || task.closing) return { closed: !task, blocked: Boolean(task?.closing) };
     task.closing = true;
@@ -324,6 +329,10 @@ export function createTaskManager({
       const flushRes = await rpcHost?.requestFlush?.(appId, { reason, timeoutMs: 2500 })
         .catch((err) => ({ ok: false, status: 'failed', error: err?.message || '保存失败' }));
       if (flushRes && flushRes.ok === false) {
+        if (protectUnsaved) {
+          task.closing = false;
+          return { closed: false, blocked: true, flushRes };
+        }
         if (typeof confirmUnsavedClose === 'function') {
           const app = getAppById?.(appId);
           setDrawerOpen(false);
@@ -382,6 +391,26 @@ export function createTaskManager({
       }
     }
     return { closed: true, blocked: false };
+  }
+
+  async function withMigrationAppsClosed(appIds, operation) {
+    const targets = [...new Set(appIds)];
+    if (targets.some((id) => migrationLocks.has(id))) {
+      throw new Error('所选应用已有迁移进行中，请稍后重试');
+    }
+    for (const id of targets) migrationLocks.add(id);
+    try {
+      for (const appId of targets) {
+        const result = await closeApp(appId, { reason: 'legacy-migration', protectUnsaved: true });
+        if (!result.closed) {
+          const name = getAppById?.(appId)?.manifest?.name || appId;
+          throw new Error(`“${name}”仍未完成保存，未开始迁移；请回到应用处理未保存的数据后重试。`);
+        }
+      }
+      return await operation();
+    } finally {
+      for (const id of targets) migrationLocks.delete(id);
+    }
   }
 
   async function flushAllTasks(reason = 'flush') {
@@ -648,6 +677,7 @@ export function createTaskManager({
     closeApp,
     forceKillApp,
     clearAllTasks,
+    withMigrationAppsClosed,
     flushAllTasks,
     reloadApp,
     setAppTitle,

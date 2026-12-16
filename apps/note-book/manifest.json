@@ -1,7 +1,7 @@
 {
   "id": "note-book",
   "name": "便签",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "轻量安静的个人便签本：支持本地私密存储、单文件导入导出、一键复制、填入 DSH 输入框、快捷速记及跨应用传递。",
   "category": "productivity",
   "entry": "index.html",

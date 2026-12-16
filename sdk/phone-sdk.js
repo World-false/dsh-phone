@@ -6,6 +6,8 @@
 (function attachPhoneSdk(globalScope) {
   const CHANNEL = 'dsh-phone-rpc';
 const DEFAULT_TIMEOUT_MS = 30000;
+// 授权弹窗和宿主草稿确认各自有期限，等待用户不占用执行计时。
+const USER_WAIT_TIMEOUT_MS = 140000;
 
 function detectAppContext() {
   if (typeof window === 'undefined') {
@@ -39,6 +41,7 @@ function createSdkInstance() {
   let timeoutMs = DEFAULT_TIMEOUT_MS;
   let targetOrigin = '*';
   const pending = new Map();
+  const storageMigrationRevisions = new Map();
   const eventListeners = new Map();
   const boundMediaElements = new Set();
   const mediaHookedElements = new WeakSet();
@@ -166,9 +169,33 @@ function createSdkInstance() {
     hostWin.postMessage(message, targetOrigin);
   }
 
+  function armRequestTimer(id, entry, phase = 'executing') {
+    clearTimeout(entry.timer);
+    entry.phase = phase;
+    const waiting = phase !== 'executing';
+    entry.timer = setTimeout(() => {
+      if (pending.get(id) !== entry) return;
+      pending.delete(id);
+      const error = new Error(waiting
+        ? '本次操作已超过等待确认时间，请重新操作。'
+        : `RPC 调用超时: ${entry.method}`);
+      error.code = waiting ? 'AUTHORIZATION_TIMEOUT' : 'TIMEOUT';
+      entry.reject(error);
+    }, waiting ? USER_WAIT_TIMEOUT_MS : timeoutMs);
+  }
+
   function handleMessage(event) {
     const data = event?.data;
     if (!data || typeof data !== 'object' || data.channel !== CHANNEL) {
+      return;
+    }
+
+    if (data.type === 'progress' && data.id && event.source === window.parent) {
+      const entry = pending.get(data.id);
+      if (entry && data.phase !== entry.phase &&
+          ['executing', 'awaiting_permission', 'awaiting_draft'].includes(data.phase)) {
+        armRequestTimer(data.id, entry, data.phase);
+      }
       return;
     }
 
@@ -265,14 +292,9 @@ function createSdkInstance() {
     }
     const id = `req_${Date.now()}_${++reqCounter}`;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        const err = new Error(`RPC 调用超时: ${method}`);
-        err.code = 'TIMEOUT';
-        reject(err);
-      }, timeoutMs);
-
-      pending.set(id, { resolve, reject, timer });
+      const entry = { resolve, reject, method, timer: null, phase: null };
+      pending.set(id, entry);
+      armRequestTimer(id, entry);
 
       postToHost({
         channel: CHANNEL,
@@ -328,14 +350,19 @@ function createSdkInstance() {
     },
 
     storage: {
-      get(key) {
-        return rpcCall('storage.get', { key });
+      async get(key) {
+        const snapshot = await rpcCall('storage.get', { key, withMigrationRevision: true });
+        if (snapshot && Object.hasOwn(snapshot, 'migrationRevision')) {
+          storageMigrationRevisions.set(key, snapshot.migrationRevision);
+          return snapshot.value;
+        }
+        return snapshot;
       },
       set(key, value) {
-        return rpcCall('storage.set', { key, value });
+        return rpcCall('storage.set', { key, value, migrationRevision: storageMigrationRevisions.get(key) });
       },
       remove(key) {
-        return rpcCall('storage.remove', { key });
+        return rpcCall('storage.remove', { key, migrationRevision: storageMigrationRevisions.get(key) });
       },
       listKeys() {
         return rpcCall('storage.listKeys', {});

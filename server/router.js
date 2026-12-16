@@ -98,6 +98,10 @@ function getStatusCodeForError(err) {
     case 'OBFUSCATED_CODE':
     case 'UNSAFE_ZIP_PATH':
       return 400;
+    case 'DSH_NO_WORKSPACE':
+    case 'DSH_DRAFT_CHANGED':
+    case 'DSH_DRAFT_BUSY':
+      return 409;
     case 'NOT_IMPLEMENTED_YET':
       return 501;
     case 'DSH_UNAVAILABLE':
@@ -109,6 +113,7 @@ function getStatusCodeForError(err) {
     case 'RESPONSE_TOO_LARGE':
       return 502;
     case 'TIMEOUT':
+    case 'AUTHORIZATION_TIMEOUT':
       return 504;
     default:
       return 500;
@@ -454,7 +459,7 @@ export function createRouter({
           }
         }
         if (pathname === '/api/host-bridge/commands' && method === 'GET') {
-          fb.attachCommandStream(req, res);
+          fb.attachCommandStream(req, res, urlObj.searchParams.get('clientId'));
           return;
         }
         if (pathname === '/api/host-bridge/result' && method === 'POST') {
@@ -666,7 +671,7 @@ export function createRouter({
         }
         const body = await readJsonBody(req);
         const result = bm.scanOldPluginData
-          ? await bm.scanOldPluginData(body?.oldDirPath)
+          ? await bm.scanOldPluginData(body?.oldDirPath, { targetAppId: body?.targetAppId })
           : await bm.scanLegacy(body);
         sendJson(res, 200, { ok: true, ...result });
         return;
@@ -682,6 +687,8 @@ export function createRouter({
         const result = bm.runOldPluginMigration
           ? await bm.runOldPluginMigration(body)
           : await bm.runMigration(body);
+        const changedApps = [...new Set((result?.migratedItems || []).filter((item) => !item.fileOnly).map((item) => item.targetAppId))];
+        if (changedApps.length > 0) sseBus?.emit('migration.completed', { appIds: changedApps });
         sendJson(res, 200, { ok: true, ...result });
         return;
       }
@@ -862,13 +869,17 @@ export function createRouter({
           if (sub.length === 2) {
             const key = sub[1];
             if (method === 'GET') {
-              const value = await storageManager.getValue(appId, key);
+              const read = storageManager.getValueWithMigrationRevision
+                ? await storageManager.getValueWithMigrationRevision(appId, key)
+                : { value: await storageManager.getValue(appId, key), migrationRevision: '' };
+              const { value, migrationRevision } = read;
               sendJson(res, 200, {
                 ok: true,
                 appId,
                 key,
                 value: value === undefined ? null : value,
                 exists: value !== undefined,
+                migrationRevision,
               });
               return;
             }
@@ -876,12 +887,18 @@ export function createRouter({
               const body = await readJsonBody(req);
               const val =
                 body && typeof body === 'object' && Object.hasOwn(body, 'value') ? body.value : body;
-              await storageManager.setValue(appId, key, val);
+              await storageManager.setValue(appId, key, val, {
+                checkMigrationRevision: true,
+                expectedMigrationRevision: req.headers['x-dsh-storage-revision'],
+              });
               sendJson(res, 200, { ok: true, appId, key, value: val });
               return;
             }
             if (method === 'DELETE') {
-              await storageManager.removeValue(appId, key);
+              await storageManager.removeValue(appId, key, {
+                checkMigrationRevision: true,
+                expectedMigrationRevision: req.headers['x-dsh-storage-revision'],
+              });
               sendJson(res, 200, { ok: true, appId, key, deleted: true });
               return;
             }

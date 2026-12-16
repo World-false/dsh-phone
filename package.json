@@ -1,6 +1,6 @@
 {
   "name": "dsh-phone",
-  "version": "0.1.0",
+  "version": "0.1.1-dev.1",
   "private": true,
   "license": "MIT",
   "description": "DSH 独立小手机插件：统一宿主中转层、三档十三大项权限治理、零第三方运行依赖的个人应用宿主",

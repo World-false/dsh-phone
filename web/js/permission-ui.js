@@ -45,26 +45,65 @@ function createEl(tag, className, text) {
   return el;
 }
 
-function closeModalWithTransition(backdrop, modal, onRemoved) {
-  if (!backdrop || !backdrop.isConnected) {
-    onRemoved?.();
-    return;
+// 同一时刻可能有多个应用申请权限。只让最上层弹窗处理键盘，
+// 下层弹窗先超时时，将它原来的返回焦点交给上层。
+const dialogStack = [];
+
+export function mountAccessibleDialog(dialog, { label, initialFocus, onCancel }) {
+  const previous = document.activeElement;
+  // 记住同源应用触发请求的具体控件；跨域应用只恢复 iframe 本身。
+  const inner = previous?.tagName === 'IFRAME' ? previous.contentDocument?.activeElement : null;
+  const entry = { dialog, previous, inner };
+  dialogStack.push(entry);
+  dialog.setAttribute('aria-label', label);
+  dialog.setAttribute('aria-modal', 'true');
+
+  function cancel(event) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    onCancel();
   }
-  let finished = false;
-  const finish = () => {
-    if (finished) return;
-    finished = true;
-    clearTimeout(fallbackTimer);
-    modal?.removeEventListener('transitionend', onTransitionEnd);
-    backdrop.remove();
-    onRemoved?.();
+
+  function onKeyDown(event) {
+    if (dialogStack.at(-1) !== entry || event.isComposing) return;
+    if (event.key === 'Escape') return cancel(event);
+    if (event.key !== 'Tab') return;
+    const stops = Array.from(dialog.querySelectorAll('button, input, select, textarea, a[href], [tabindex]'))
+      .filter(el => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length);
+    const first = stops[0];
+    const last = stops.at(-1);
+    const active = document.activeElement;
+    if (!first || !stops.includes(active) || active === (event.shiftKey ? first : last)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first)?.focus();
+    }
+  }
+
+  dialog.addEventListener('cancel', cancel);
+  // 按钮临时禁用、权限树重绘会让焦点短暂落在 body；仍要先于外壳拦截 Esc。
+  window.addEventListener('keydown', onKeyDown, true);
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  initialFocus?.focus({ preventScroll: true });
+
+  return () => {
+    const index = dialogStack.indexOf(entry);
+    if (index < 0) return;
+    const above = dialogStack[index + 1];
+    if (above && dialog.contains(above.previous)) {
+      above.previous = entry.previous;
+      above.inner = entry.inner;
+    }
+    dialogStack.splice(index, 1);
+    window.removeEventListener('keydown', onKeyDown, true);
+    dialog.removeEventListener('cancel', cancel);
+    dialog.close();
+    dialog.remove();
+    if (!above && entry.previous?.isConnected) {
+      entry.previous.focus({ preventScroll: true });
+      if (entry.inner?.isConnected) entry.inner.focus({ preventScroll: true });
+    }
   };
-  const onTransitionEnd = (e) => {
-    if (e.target === modal) finish();
-  };
-  const fallbackTimer = setTimeout(finish, 200);
-  modal?.addEventListener('transitionend', onTransitionEnd);
-  backdrop.classList.add('is-closing');
 }
 
 function normalizeCatalog(rawCatalog) {
@@ -694,10 +733,8 @@ export function openInstallModal({
           ? defaultPermissions.promptAfterDenyDefault
           : true;
 
-  const backdrop = createEl('div', 'perm-modal-backdrop');
+  const backdrop = createEl('dialog', 'perm-modal-backdrop');
   const modal = createEl('div', 'perm-modal');
-  modal.setAttribute('role', 'dialog');
-  modal.setAttribute('aria-modal', 'true');
 
   // Header
   const header = createEl('div', 'perm-modal-header');
@@ -898,10 +935,8 @@ export function openInstallModal({
   });
 
   function cleanup() {
-    document.removeEventListener('keydown', onKeyDown);
-    closeModalWithTransition(backdrop, modal, () => {
-      treeCtrl.destroy();
-    });
+    unmount();
+    treeCtrl.destroy();
   }
 
   function handleCancel() {
@@ -927,18 +962,15 @@ export function openInstallModal({
     resolvePromise({ confirmed: true, ...payload });
   }
 
-  function onKeyDown(e) {
-    if (e.key === 'Escape') handleCancel();
-  }
-
   closeBtn.addEventListener('click', handleCancel);
   cancelBtn.addEventListener('click', handleCancel);
   confirmBtn.addEventListener('click', handleConfirm);
   backdrop.addEventListener('click', (e) => {
     if (e.target === backdrop) handleCancel();
   });
-  document.addEventListener('keydown', onKeyDown);
-  document.body.appendChild(backdrop);
+  const unmount = mountAccessibleDialog(backdrop, {
+    label: titleEl.textContent, initialFocus: closeBtn, onCancel: handleCancel,
+  });
 
   promise.close = handleCancel;
   return promise;
@@ -948,23 +980,19 @@ export function openInstallModal({
  * 打开运行时动态权限请求弹窗
  * 提供：本次允许 / 始终允许 / 拒绝，并展示高风险及额度/电脑安全大白话后果警告
  */
-export function openRuntimePromptModal({ app, permissionMeta, onDecision } = {}) {
+export function openRuntimePromptModal({ app, permissionMeta, onDecision, waitMs = 120000 } = {}) {
   const permId = permissionMeta?.id || '';
   const appName = app?.manifest?.name || app?.name || app?.id || '未知应用';
   const reason = permissionMeta?.reason || getManifestReasonForPermission(app, permId);
 
-  const backdrop = createEl('div', 'perm-modal-backdrop');
+  const backdrop = createEl('dialog', 'perm-modal-backdrop');
   const modal = createEl('div', 'perm-modal perm-modal--compact');
-  modal.setAttribute('role', 'dialog');
-  modal.setAttribute('aria-modal', 'true');
 
   const header = createEl('div', 'perm-modal-header');
-  const titleGroup = createEl('div', 'perm-modal-title-group');
-  titleGroup.appendChild(createEl('h3', 'perm-modal-title', '应用请求使用新权限'));
-  titleGroup.appendChild(
-    createEl('p', 'perm-modal-subtitle', `“${appName}”正在尝试使用一项尚未授权的能力`)
-  );
-  header.appendChild(titleGroup);
+  const runtimeBadge = createEl('div', 'perm-runtime-badge');
+  applyIcon(runtimeBadge, permissionMeta?.risk === 'high' ? 'shieldAlert' : 'lock', { size: 18 });
+  const title = `${appName} 请求权限`;
+  header.append(runtimeBadge, createEl('h3', 'perm-modal-title', title));
 
   const closeBtn = createEl('button', 'perm-modal-close');
   closeBtn.type = 'button';
@@ -975,17 +1003,10 @@ export function openRuntimePromptModal({ app, permissionMeta, onDecision } = {})
 
   const body = createEl('div', 'perm-modal-body');
 
-  const appRow = createEl('div', 'perm-runtime-app');
-  const runtimeBadge = createEl('div', 'perm-runtime-badge');
-  applyIcon(runtimeBadge, permissionMeta?.risk === 'high' ? 'shieldAlert' : 'lock', { size: 18 });
-  appRow.appendChild(runtimeBadge);
-  const appInfo = createEl('div', 'perm-item-info');
-  appInfo.appendChild(createEl('div', 'perm-item-name', appName));
-  appInfo.appendChild(
-    createEl('div', 'perm-item-desc', `申请权限：${permissionMeta?.name || permId}`)
-  );
-  appRow.appendChild(appInfo);
-  body.appendChild(appRow);
+  // 让窄屏下的说明与风险提示也可以用方向键和 PageDown 浏览。
+  body.tabIndex = 0;
+  body.setAttribute('role', 'region');
+  body.setAttribute('aria-label', '权限说明与风险提示');
 
   const permBox = createEl('div', 'perm-runtime-perm-box');
   const riskLabel =
@@ -1027,8 +1048,7 @@ export function openRuntimePromptModal({ app, permissionMeta, onDecision } = {})
   const silentCheck = document.createElement('input');
   silentCheck.type = 'checkbox';
   silentLabel.appendChild(silentCheck);
-  silentLabel.appendChild(createEl('span', '', '如果我点拒绝，以后不再对这个应用重复弹窗'));
-  body.appendChild(silentLabel);
+  silentLabel.appendChild(createEl('span', '', '拒绝后不再询问此应用'));
 
   modal.appendChild(body);
 
@@ -1053,7 +1073,7 @@ export function openRuntimePromptModal({ app, permissionMeta, onDecision } = {})
   btnRow.appendChild(onceBtn);
   btnRow.appendChild(alwaysBtn);
   btnRow.appendChild(denyBtn);
-  actionsWrap.appendChild(btnRow);
+  actionsWrap.append(silentLabel, btnRow);
   footer.appendChild(actionsWrap);
   modal.appendChild(footer);
   backdrop.appendChild(modal);
@@ -1067,29 +1087,24 @@ export function openRuntimePromptModal({ app, permissionMeta, onDecision } = {})
   function decide(decision) {
     if (settled) return;
     settled = true;
-    document.removeEventListener('keydown', onKeyDown);
-    closeModalWithTransition(backdrop, modal);
-    onDecision?.(decision);
+    clearTimeout(timer);
+    unmount();
     resolvePromise(decision);
+    onDecision?.(decision);
   }
 
-  function onKeyDown(e) {
-    if (e.key === 'Escape') {
-      decide(silentCheck.checked ? 'deny_silent' : 'deny');
-    }
-  }
-
+  const cancel = () => decide('cancel');
   onceBtn.addEventListener('click', () => decide('allow_once'));
   alwaysBtn.addEventListener('click', () => decide('allow_always'));
   denyBtn.addEventListener('click', () => decide(silentCheck.checked ? 'deny_silent' : 'deny'));
-  closeBtn.addEventListener('click', () => decide(silentCheck.checked ? 'deny_silent' : 'deny'));
+  closeBtn.addEventListener('click', cancel);
   backdrop.addEventListener('click', (e) => {
-    if (e.target === backdrop) {
-      decide(silentCheck.checked ? 'deny_silent' : 'deny');
-    }
+    if (e.target === backdrop) cancel();
   });
-  document.addEventListener('keydown', onKeyDown);
-  document.body.appendChild(backdrop);
+  const unmount = mountAccessibleDialog(backdrop, {
+    label: title, initialFocus: closeBtn, onCancel: cancel,
+  });
+  const timer = setTimeout(() => decide('prompt_timeout'), waitMs);
 
   promise.close = (reason = 'cancel') => decide(reason);
   return promise;

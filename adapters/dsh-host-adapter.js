@@ -36,7 +36,7 @@ export function createFrontendHostBridge({ sseBus, commandTimeoutMs = 8000 } = {
     capabilities: {},
   };
 
-  const commandClients = new Set();
+  const commandClients = new Map(); // response -> 页面 ID（草稿只写到请求来自的页面）
   const pendingCommands = new Map();
   const registeredQuickButtons = [];
 
@@ -98,7 +98,7 @@ export function createFrontendHostBridge({ sseBus, commandTimeoutMs = 8000 } = {
     };
   }
 
-  function attachCommandStream(req, res) {
+  function attachCommandStream(req, res, clientId = null) {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
@@ -109,7 +109,7 @@ export function createFrontendHostBridge({ sseBus, commandTimeoutMs = 8000 } = {
       res.flushHeaders();
     }
 
-    commandClients.add(res);
+    commandClients.set(res, typeof clientId === 'string' && clientId ? clientId : null);
     clientState.connected = true;
     clientState.lastSeenAt = Date.now();
 
@@ -142,10 +142,14 @@ export function createFrontendHostBridge({ sseBus, commandTimeoutMs = 8000 } = {
     res.on('error', cleanup);
   }
 
-  function dispatchCommand(action, payload = {}, { waitAck = true } = {}) {
-    const aliveClients = Array.from(commandClients).filter(
-      (res) => !res.writableEnded && !res.destroyed
+  function dispatchCommand(action, payload = {}, { waitAck = true, clientId = null } = {}) {
+    let aliveClients = Array.from(commandClients.keys()).filter(
+      (res) => !res.writableEnded && !res.destroyed && (!clientId || commandClients.get(res) === clientId)
     );
+    if (action === 'fillInput') {
+      // 即使没有页面 ID（旧调用方），也不会把一份草稿写进多个标签页。
+      aliveClients = aliveClients.slice(-1);
+    }
     if (aliveClients.length === 0) {
       if (!waitAck) {
         return Promise.resolve({ delivered: false, queued: true });
@@ -174,13 +178,26 @@ export function createFrontendHostBridge({ sseBus, commandTimeoutMs = 8000 } = {
     }
 
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pendingCommands.delete(commandId);
-        reject(createBridgeError('DSH_UNAVAILABLE', `DSH 前端执行指令 “${action}” 超时`));
-      }, commandTimeoutMs);
-      if (typeof timer.unref === 'function') timer.unref();
-
-      pendingCommands.set(commandId, { resolve, reject, timer, action });
+      const pending = {
+        resolve, reject, action, timer: null, waitingForDraft: false,
+        expectedClientId: action === 'fillInput' ? commandClients.get(aliveClients[0]) : null,
+      };
+      function armTimer(waitingForDraft) {
+        clearTimeout(pending.timer);
+        pending.waitingForDraft = waitingForDraft;
+        pending.timer = setTimeout(() => {
+          pendingCommands.delete(commandId);
+          const code = waitingForDraft ? 'AUTHORIZATION_TIMEOUT' : 'DSH_UNAVAILABLE';
+          const message = waitingForDraft
+            ? '草稿确认已超时，没有修改草稿。请重新操作。'
+            : `DSH 前端执行指令 “${action}” 超时`;
+          reject(createBridgeError(code, message));
+        }, waitingForDraft ? 128000 : commandTimeoutMs);
+        pending.timer.unref?.();
+      }
+      pending.armTimer = armTimer;
+      pendingCommands.set(commandId, pending);
+      armTimer(false);
 
       let sentCount = 0;
       for (const clientRes of aliveClients) {
@@ -189,21 +206,30 @@ export function createFrontendHostBridge({ sseBus, commandTimeoutMs = 8000 } = {
         }
       }
       if (sentCount === 0) {
-        clearTimeout(timer);
+        clearTimeout(pending.timer);
         pendingCommands.delete(commandId);
         reject(createBridgeError('DSH_UNAVAILABLE', `DSH 前端指令通道不可写，无法执行 “${action}”`));
       }
     });
   }
 
-  function resolveCommandResult({ commandId, ok = true, data = null, error = null } = {}) {
+  function resolveCommandResult({ commandId, clientId, phase, ok = true, data = null, error = null } = {}) {
     if (!commandId) {
       throw createBridgeError('INVALID_PARAMS', '缺少 commandId');
     }
     const pending = pendingCommands.get(commandId);
-    if (!pending) {
+    if (!pending || (pending.expectedClientId && pending.expectedClientId !== clientId)) {
       return { matched: false, commandId };
     }
+    if (phase === 'awaiting_draft' && pending.action === 'fillInput' && !pending.waitingForDraft) {
+      pending.armTimer(true);
+      return { matched: true, commandId, awaitingDraft: true };
+    }
+    if (phase === 'executing_draft' && pending.action === 'fillInput' && pending.waitingForDraft) {
+      pending.armTimer(false);
+      return { matched: true, commandId, executingDraft: true };
+    }
+    if (phase) return { matched: false, commandId };
     pendingCommands.delete(commandId);
     clearTimeout(pending.timer);
     if (ok) {
@@ -247,7 +273,7 @@ export function createFrontendHostBridge({ sseBus, commandTimeoutMs = 8000 } = {
       pending.reject(createBridgeError('DSH_UNAVAILABLE', 'DSH 前端桥接正在关闭'));
     }
     pendingCommands.clear();
-    for (const res of Array.from(commandClients)) {
+    for (const res of Array.from(commandClients.keys())) {
       try {
         if (!res.writableEnded) res.end();
         res.destroy?.();
@@ -472,24 +498,22 @@ export function createDshHostAdapter({
       if (typeof text !== 'string') {
         throw createBridgeError('INVALID_PARAMS', 'fillInput 需要提供字符串 text');
       }
-      const mode = requireHostOrCtx(['fillInput', 'setInputText'], '填入 DSH 输入框（不自动发送）');
-      if (mode.mode === 'injected') {
-        // 严守中风险边界：仅将内容填入输入框，绝不自动替用户点击发送
-        const result = await invokeInjected(mode.fn, '填入 DSH 输入框（不自动发送）', {
-          text,
-          appId: typeof input === 'object' ? input?.appId || null : null,
-        });
-        return {
-          filled: result?.filled !== false,
-          text: typeof result?.text === 'string' ? result.text : text,
-        };
-      }
-
+      const host = resolveInjectedHost();
+      const safeFill = hasMethod(host, ['fillInputSafely']);
       const appId = typeof input === 'object' ? input?.appId || null : null;
-      const result = await bridge.dispatchCommand('fillInput', { text, appId });
+      if (safeFill) {
+        // 可选宿主接口需同时检查草稿冲突并保证不提交。
+        return invokeInjected(safeFill, '安全填入 DSH 输入框（不自动发送）', { text, appId });
+      }
+      if (!ctx) {
+        throw createBridgeError('DSH_UNAVAILABLE', '当前宿主不支持保留未发送草稿，请复制后手动粘贴。');
+      }
+      const clientId = typeof input?.clientId === 'string' ? input.clientId : null;
+      const result = await bridge.dispatchCommand('fillInput', { text, appId }, { clientId });
       return {
-        filled: result?.filled !== false,
-        text: typeof result?.text === 'string' ? result.text : text,
+        filled: result?.filled === true,
+        cancelled: result?.cancelled === true,
+        ...(result?.filled === true ? { text, mode: result.mode || 'keep' } : {}),
       };
     },
 

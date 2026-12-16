@@ -585,7 +585,7 @@ export function createRpcHost({
     return res.app || res;
   }
 
-  async function ensurePermission(appId, app, permissionId, { instanceToken = null } = {}) {
+  async function ensurePermission(appId, app, permissionId, { instanceToken = null, requestPhase = null } = {}) {
     const declaredMap = getDeclaredPermissionMap(app?.manifest);
     if (!declaredMap.has(permissionId)) {
       throw createRpcError(
@@ -597,6 +597,7 @@ export function createRpcHost({
 
     const checkRes = await client.checkOrPromptPermission(appId, { permissionId });
     if (checkRes?.allowed) {
+      assertSameSessionInstance(appId, instanceToken);
       return checkRes;
     }
 
@@ -612,6 +613,7 @@ export function createRpcHost({
     let promptPromise = pendingPrompts.get(promptKey);
     const isPromptLeader = !promptPromise;
 
+    requestPhase?.('awaiting_permission');
     if (!promptPromise) {
       promptPromise = (async () => {
         if (permMetaMap.size === 0) {
@@ -633,6 +635,7 @@ export function createRpcHost({
           reason: declaredInfo?.reason || baseMeta.reason || '',
         };
 
+        assertSameSessionInstance(appId, instanceToken);
         let rawDecision;
         if (typeof promptRuntimePermission === 'function') {
           rawDecision = await promptRuntimePermission({
@@ -652,6 +655,10 @@ export function createRpcHost({
               ? rawDecision.decision
               : 'deny';
 
+        assertSameSessionInstance(appId, instanceToken);
+        if (decision === 'prompt_timeout') {
+          throw createRpcError('AUTHORIZATION_TIMEOUT', '等待授权超时，本次没有执行。请重新点击功能后再试。', permissionId);
+        }
         if (decision === 'external_update') {
           const recheck = await client.checkOrPromptPermission(appId, { permissionId });
           if (recheck?.allowed) {
@@ -704,7 +711,12 @@ export function createRpcHost({
       pendingPrompts.set(promptKey, promptPromise);
     }
 
-    const res = await promptPromise;
+    let res;
+    try {
+      res = await promptPromise;
+    } finally {
+      requestPhase?.('executing');
+    }
     if (instanceToken) {
       assertSameSessionInstance(appId, instanceToken);
     }
@@ -719,7 +731,7 @@ export function createRpcHost({
     return res;
   }
 
-  async function ensureNetRequestPermission(appId, app, targetUrl, { instanceToken = null } = {}) {
+  async function ensureNetRequestPermission(appId, app, targetUrl, { instanceToken = null, requestPhase = null } = {}) {
     if (typeof targetUrl !== 'string' || !/^https?:\/\//i.test(targetUrl)) {
       throw createRpcError('INVALID_PARAMS', 'net.request 必须提供合法的 http/https 网址');
     }
@@ -730,10 +742,10 @@ export function createRpcHost({
 
     if (isLocalOrPrivateUrl(targetUrl)) {
       if (hasLocalLan) {
-        return ensurePermission(appId, app, 'net.localLan', { instanceToken });
+        return ensurePermission(appId, app, 'net.localLan', { instanceToken, requestPhase });
       }
       if (hasUnrestricted) {
-        await ensurePermission(appId, app, 'net.unrestricted', { instanceToken });
+        await ensurePermission(appId, app, 'net.unrestricted', { instanceToken, requestPhase });
         throw createRpcError(
           'PERMISSION_DENIED',
           '访问本机或局域网服务需要额外声明并授权 net.localLan 权限',
@@ -748,10 +760,10 @@ export function createRpcHost({
     }
 
     if (hasUnrestricted && !hasWhitelist) {
-      return ensurePermission(appId, app, 'net.unrestricted', { instanceToken });
+      return ensurePermission(appId, app, 'net.unrestricted', { instanceToken, requestPhase });
     }
     if (hasWhitelist && !hasUnrestricted) {
-      return ensurePermission(appId, app, 'net.whitelist', { instanceToken });
+      return ensurePermission(appId, app, 'net.whitelist', { instanceToken, requestPhase });
     }
     if (hasWhitelist && hasUnrestricted) {
       const checkUnrestricted = await client.checkOrPromptPermission(appId, { permissionId: 'net.unrestricted' });
@@ -759,18 +771,18 @@ export function createRpcHost({
       if (isDomainInWhitelist(targetUrl, app?.manifest?.whitelistDomains)) {
         const checkWl = await client.checkOrPromptPermission(appId, { permissionId: 'net.whitelist' });
         if (checkWl?.allowed) return checkWl;
-        return ensurePermission(appId, app, 'net.whitelist', { instanceToken });
+        return ensurePermission(appId, app, 'net.whitelist', { instanceToken, requestPhase });
       }
-      return ensurePermission(appId, app, 'net.unrestricted', { instanceToken });
+      return ensurePermission(appId, app, 'net.unrestricted', { instanceToken, requestPhase });
     }
 
     throw createRpcError('NOT_DECLARED', '应用清单未声明 net.whitelist 或 net.unrestricted 权限', 'net.whitelist');
   }
 
-  async function dispatchRpcMethod(appId, app, method, params = {}, requestInstanceToken = null) {
+  async function dispatchRpcMethod(appId, app, method, params = {}, requestInstanceToken = null, requestPhase = null) {
     const encodedAppId = encodeURIComponent(appId);
     const activeToken = requestInstanceToken || sessions.get(appId)?.instanceToken || null;
-    const ensureAppPerm = (permId) => ensurePermission(appId, app, permId, { instanceToken: activeToken });
+    const ensureAppPerm = (permId) => ensurePermission(appId, app, permId, { instanceToken: activeToken, requestPhase });
 
     switch (method) {
       // 1. UI & 窗口控制
@@ -865,7 +877,8 @@ export function createRpcHost({
           `/api/apps/${encodedAppId}/storage/${encodeURIComponent(params.key)}`,
           { grantToken: perm?.grantToken }
         );
-        return res.exists ? res.value : null;
+        const value = res.exists ? res.value : null;
+        return params.withMigrationRevision ? { value, migrationRevision: res.migrationRevision || '' } : value;
       }
       case 'storage.set': {
         const perm = await ensureAppPerm('storage.private');
@@ -874,7 +887,10 @@ export function createRpcHost({
         }
         await client.requestJson(
           `/api/apps/${encodedAppId}/storage/${encodeURIComponent(params.key)}`,
-          { method: 'PUT', body: { value: params.value }, grantToken: perm?.grantToken }
+          {
+            method: 'PUT', body: { value: params.value }, grantToken: perm?.grantToken,
+            headers: params.migrationRevision ? { 'x-dsh-storage-revision': params.migrationRevision } : undefined,
+          }
         );
         return { saved: true };
       }
@@ -885,7 +901,10 @@ export function createRpcHost({
         }
         await client.requestJson(
           `/api/apps/${encodedAppId}/storage/${encodeURIComponent(params.key)}`,
-          { method: 'DELETE', grantToken: perm?.grantToken }
+          {
+            method: 'DELETE', grantToken: perm?.grantToken,
+            headers: params.migrationRevision ? { 'x-dsh-storage-revision': params.migrationRevision } : undefined,
+          }
         );
         return { deleted: true };
       }
@@ -1140,7 +1159,7 @@ export function createRpcHost({
 
       // 5. 指定外部联网与无限制联网
       case 'net.request': {
-        const perm = await ensureNetRequestPermission(appId, app, params.url, { instanceToken: activeToken });
+        const perm = await ensureNetRequestPermission(appId, app, params.url, { instanceToken: activeToken, requestPhase });
         return client.requestJson(`/api/apps/${encodedAppId}/net/request`, {
           method: 'POST',
           grantToken: perm?.grantToken,
@@ -1361,8 +1380,18 @@ export function createRpcHost({
         return client.dshAction(appId, 'readStatus', {}, perm?.grantToken);
       }
       case 'dsh.fillInput': {
+        if (handlers.getDshComposerAvailability?.() === false) {
+          throw createRpcError('DSH_NO_WORKSPACE', '请先打开一个 DSH 工作区，再将便签内容填入对话框。');
+        }
         const perm = await ensureAppPerm('dsh.fillInput');
-        return client.dshAction(appId, 'fillInput', { text: params.text ?? '' }, perm?.grantToken);
+        const clientId = handlers.getDshFrontendId?.() || null;
+        // 宿主自己的草稿确认有独立期限；实际找不到编辑器或桥接故障仍由宿主快速返回。
+        if (clientId) requestPhase?.('awaiting_draft');
+        try {
+          return await client.dshAction(appId, 'fillInput', { text: params.text ?? '', clientId }, perm?.grantToken);
+        } finally {
+          if (clientId) requestPhase?.('executing');
+        }
       }
       case 'dsh.registerQuickButton': {
         const perm = await ensureAppPerm('dsh.quickButton');
@@ -1587,7 +1616,11 @@ export function createRpcHost({
 
     try {
       const app = await resolveApp(appId);
-      const result = await dispatchRpcMethod(appId, app, data.method, data.params || {}, session.instanceToken);
+      const requestPhase = (phase) => {
+        if (sessions.get(appId) !== session) return;
+        postToWindow(expectedWin || sourceWin, { channel: CHANNEL, type: 'progress', id: data.id, phase });
+      };
+      const result = await dispatchRpcMethod(appId, app, data.method, data.params || {}, session.instanceToken, requestPhase);
       postToWindow(expectedWin || sourceWin, {
         channel: CHANNEL,
         type: 'response',

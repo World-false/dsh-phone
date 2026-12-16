@@ -290,6 +290,7 @@ export function createSettingsView({
   onUninstallApp,
   onOpenApp,
   onBeforeBackup,
+  withMigrationAppsClosed,
   confirmAction,
 } = {}) {
   if (!container) {
@@ -334,6 +335,8 @@ export function createSettingsView({
     scanResult: null,
     selectedIds: new Set(),
     targetOverride: '',
+    busy: false,
+    outcome: null,
   };
   let cachedCacheStats = null;
   let cachedMonitorSnap = null;
@@ -1407,6 +1410,17 @@ export function createSettingsView({
     const previewHost = createEl('div', 'settings-card-list');
     body.appendChild(previewHost);
 
+    function rememberScan(scan) {
+      migrateState.scanResult = scan;
+      migrateState.selectedIds = new Set(
+        (scan?.items || []).filter((item) => !item.alreadyMigrated && !item.needsRecovery).map((item) => item.id)
+      );
+    }
+
+    async function scanDirectory(oldDirPath, targetAppId = migrateState.targetOverride) {
+      return client.scanMigrate({ oldDirPath, ...(targetAppId ? { targetAppId } : {}) });
+    }
+
     function drawPreview() {
       previewHost.innerHTML = '';
       const scan = migrateState.scanResult;
@@ -1420,6 +1434,17 @@ export function createSettingsView({
           `扫描目录：${scan.oldDirPath} · 共 ${scan.summary?.totalFiles ?? items.length} 个文件，待迁移 ${scan.summary?.pendingCount ?? 0} 个`
         )
       );
+
+      if (migrateState.outcome) {
+        const outcome = migrateState.outcome;
+        const status = createEl('div', `perm-banner perm-banner--${outcome.failedCount ? 'warn' : 'info'}`,
+          `成功 ${outcome.migratedCount} 项，跳过 ${outcome.skippedCount} 项，失败 ${outcome.failedCount || 0} 项。重新打开目标应用即可载入，原目录未改动。`);
+        status.setAttribute('role', 'status');
+        previewHost.appendChild(status);
+        for (const item of outcome.failedItems || []) {
+          previewHost.appendChild(createEl('div', 'settings-row-desc', `${item.relPath}：${item.message}`));
+        }
+      }
 
       if (items.length === 0) {
         previewHost.appendChild(createEl('div', 'perm-tree-empty', '该目录下未发现可迁移的数据文件'));
@@ -1440,8 +1465,26 @@ export function createSettingsView({
         if (migrateState.targetOverride === val) opt.selected = true;
         targetSelect.appendChild(opt);
       }
-      targetSelect.addEventListener('change', () => {
-        migrateState.targetOverride = targetSelect.value;
+      targetSelect.disabled = migrateState.busy;
+      targetSelect.setAttribute('aria-label', '迁入目标应用');
+      targetSelect.addEventListener('change', async () => {
+        const next = targetSelect.value;
+        if (migrateState.busy) return;
+        migrateState.busy = true;
+        scanBtn.disabled = true;
+        drawPreview();
+        try {
+          const rescanned = await scanDirectory(scan.oldDirPath, next);
+          migrateState.targetOverride = next;
+          migrateState.outcome = null;
+          rememberScan(rescanned);
+        } catch (err) {
+          showToast(err.message || '重新扫描失败', true);
+        } finally {
+          migrateState.busy = false;
+          scanBtn.disabled = false;
+          drawPreview();
+        }
       });
       targetRow.appendChild(targetSelect);
       previewHost.appendChild(targetRow);
@@ -1452,7 +1495,7 @@ export function createSettingsView({
         const cb = document.createElement('input');
         cb.type = 'checkbox';
         cb.checked = migrateState.selectedIds.has(item.id);
-        cb.disabled = Boolean(item.alreadyMigrated);
+        cb.disabled = migrateState.busy || Boolean(item.alreadyMigrated);
         cb.addEventListener('change', () => {
           if (cb.checked) migrateState.selectedIds.add(item.id);
           else migrateState.selectedIds.delete(item.id);
@@ -1464,7 +1507,7 @@ export function createSettingsView({
           createEl(
             'span',
             'settings-row-desc',
-            `${item.summary} · 目标: ${item.targetAppId} · ${formatBytes(item.sizeBytes)}${item.alreadyMigrated ? ' · 已迁移过' : ''}`
+            `${item.summary} · 目标: ${item.targetAppId} · ${formatBytes(item.sizeBytes)}${item.fileOnly ? ' · 仅保存文件副本' : ''}${item.alreadyMigrated ? ' · 已迁移并核验' : item.needsRecovery ? ' · 目标缺失，可勾选后补迁' : ''}`
           )
         );
         row.appendChild(cb);
@@ -1475,56 +1518,63 @@ export function createSettingsView({
 
       const runBtn = createEl('button', 'perm-btn perm-btn--success', '确认只读复制并迁移选中项');
       runBtn.type = 'button';
+      runBtn.disabled = migrateState.busy;
       runBtn.addEventListener('click', async () => {
+        if (migrateState.busy) return;
         const itemIds = Array.from(migrateState.selectedIds);
         if (itemIds.length === 0) {
           showToast('请先勾选至少一个待迁移条目', true);
           return;
         }
-        runBtn.disabled = true;
+        migrateState.busy = true;
+        scanBtn.disabled = true;
+        drawPreview();
         try {
           const payload = {
             oldDirPath: scan.oldDirPath,
             itemIds,
             ...(migrateState.targetOverride ? { targetAppId: migrateState.targetOverride } : {}),
           };
-          const res = await client.runMigrate(payload);
-          showToast(`迁移完成：成功 ${res?.migratedCount ?? 0} 项，跳过 ${res?.skippedCount ?? 0} 项（原目录未改动）`);
-          const rescanned = await client.scanMigrate({ oldDirPath: scan.oldDirPath });
-          migrateState.scanResult = rescanned;
-          migrateState.selectedIds = new Set(
-            (rescanned?.items || []).filter((i) => !i.alreadyMigrated).map((i) => i.id)
-          );
-          drawPreview();
+          const selected = new Set(itemIds);
+          const appIds = items.filter((item) => selected.has(item.id)).map((item) => item.targetAppId);
+          if (typeof withMigrationAppsClosed !== 'function') throw new Error('当前界面无法安全暂停目标应用，请刷新小手机后重试');
+          const res = await withMigrationAppsClosed(appIds, () => client.runMigrate(payload));
+          migrateState.outcome = res;
+          showToast(res.failedCount ? '部分条目未完成，保留原件，请查看原因后重试' : '迁移完成，原目录未改动', Boolean(res.failedCount));
+          rememberScan(await scanDirectory(scan.oldDirPath));
         } catch (err) {
           showToast(err.message || '迁移执行失败', true);
         } finally {
-          runBtn.disabled = false;
+          migrateState.busy = false;
+          scanBtn.disabled = false;
+          drawPreview();
         }
       });
       previewHost.appendChild(runBtn);
     }
 
     scanBtn.addEventListener('click', async () => {
+      if (migrateState.busy) return;
       const oldDirPath = dirInput.value.trim();
       if (!oldDirPath) {
         showToast('请先输入老插件数据目录路径', true);
         return;
       }
+      migrateState.busy = true;
       scanBtn.disabled = true;
+      drawPreview();
       try {
-        const res = await client.scanMigrate({ oldDirPath });
+        const res = await scanDirectory(oldDirPath);
         migrateState.oldDirPath = oldDirPath;
-        migrateState.scanResult = res;
-        migrateState.selectedIds = new Set(
-          (res?.items || []).filter((i) => !i.alreadyMigrated).map((i) => i.id)
-        );
-        drawPreview();
+        migrateState.outcome = null;
+        rememberScan(res);
         showToast(`扫描完成，发现 ${res?.items?.length ?? 0} 个可迁移文件`);
       } catch (err) {
         showToast(err.message || '扫描目录失败', true);
       } finally {
+        migrateState.busy = false;
         scanBtn.disabled = false;
+        drawPreview();
       }
     });
 

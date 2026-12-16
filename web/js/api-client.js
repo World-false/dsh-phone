@@ -16,6 +16,7 @@ const KNOWN_SSE_EVENTS = [
   'dsh.quickClick',
   'dsh.toast',
   'backup.imported',
+  'migration.completed',
 ];
 
 function createApiError(message, code = 'INTERNAL_ERROR', status = 500, details = null) {
