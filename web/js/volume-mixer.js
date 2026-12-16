@@ -2,6 +2,8 @@
  * 两级实时音量控制：手机总音量 + 单应用独立音量（含静音），实时同步至 rpcHost 与悬浮小窗。
  */
 
+import { applyIcon, iconSvg } from './icons.js';
+
 function clampVol(v) {
   const num = Number(v);
   if (!Number.isFinite(num)) return 1;
@@ -151,18 +153,23 @@ export function createVolumeMixer({
     const masterRow = document.createElement('div');
     masterRow.className = 'volume-row';
     const masterPct = masterMuted ? 0 : Math.round(masterVolume * 100);
-    masterRow.innerHTML = `
-      <div class="volume-row-head">
-        <span>📱 手机总音量</span>
-        <span class="vol-pct">${masterMuted ? '已静音' : `${masterPct}%`}</span>
-      </div>
-    `;
+    const masterHead = document.createElement('div');
+    masterHead.className = 'volume-row-head';
+    const masterLabel = document.createElement('span');
+    masterLabel.style.cssText = 'display:inline-flex;align-items:center;gap:5px;';
+    masterLabel.innerHTML = `${iconSvg('phone', { size: 13 })}<span>手机总音量</span>`;
+    const masterPctEl = document.createElement('span');
+    masterPctEl.className = 'vol-pct';
+    masterPctEl.textContent = masterMuted ? '已静音' : `${masterPct}%`;
+    masterHead.append(masterLabel, masterPctEl);
+    masterRow.appendChild(masterHead);
+
     const masterControls = document.createElement('div');
     masterControls.className = 'volume-row-controls';
     const masterMuteBtn = document.createElement('button');
     masterMuteBtn.type = 'button';
-    masterMuteBtn.className = 'btn-secondary btn-sm';
-    masterMuteBtn.textContent = masterMuted ? '🔇' : '🔊';
+    masterMuteBtn.className = 'btn-secondary btn-sm btn-icon';
+    applyIcon(masterMuteBtn, masterMuted ? 'volumeMute' : 'volumeHigh', { size: 14 });
     masterMuteBtn.title = masterMuted ? '取消总静音' : '总静音';
     masterMuteBtn.addEventListener('click', () => setMasterVolume(masterVolume, !masterMuted));
 
@@ -176,8 +183,8 @@ export function createVolumeMixer({
       const val = Number(e.target.value) / 100;
       masterVolume = clampVol(val);
       if (val > 0 && masterMuted) masterMuted = false;
-      masterRow.querySelector('.vol-pct').textContent = masterMuted ? '已静音' : `${Math.round(masterVolume * 100)}%`;
-      masterMuteBtn.textContent = masterMuted ? '🔇' : '🔊';
+      masterPctEl.textContent = masterMuted ? '已静音' : `${Math.round(masterVolume * 100)}%`;
+      applyIcon(masterMuteBtn, masterMuted ? 'volumeMute' : 'volumeHigh', { size: 14 });
       pushToAllApps();
       schedulePersistMaster();
     });
@@ -205,18 +212,22 @@ export function createVolumeMixer({
       const row = document.createElement('div');
       row.className = 'volume-row';
       const runningTag = runningSet.has(app.id) ? ' · 运行中' : '';
-      row.innerHTML = `
-        <div class="volume-row-head">
-          <span>${app.manifest?.name || app.id}${runningTag}</span>
-          <span class="vol-pct">${entry.muted ? '已静音' : `${Math.round(entry.volume * 100)}% (实际 ${effectivePct}%)`}</span>
-        </div>
-      `;
+      const rowHead = document.createElement('div');
+      rowHead.className = 'volume-row-head';
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = `${app.manifest?.name || app.id}${runningTag}`;
+      const pctSpan = document.createElement('span');
+      pctSpan.className = 'vol-pct';
+      pctSpan.textContent = entry.muted ? '已静音' : `${Math.round(entry.volume * 100)}% (实际 ${effectivePct}%)`;
+      rowHead.append(nameSpan, pctSpan);
+      row.appendChild(rowHead);
+
       const controls = document.createElement('div');
       controls.className = 'volume-row-controls';
       const muteBtn = document.createElement('button');
       muteBtn.type = 'button';
-      muteBtn.className = 'btn-secondary btn-sm';
-      muteBtn.textContent = entry.muted ? '🔇' : '🔈';
+      muteBtn.className = 'btn-secondary btn-sm btn-icon';
+      applyIcon(muteBtn, entry.muted ? 'volumeMute' : 'volumeLow', { size: 14 });
       muteBtn.addEventListener('click', () => setAppVolume(app.id, entry.volume, !entry.muted));
 
       const slider = document.createElement('input');
@@ -231,8 +242,8 @@ export function createVolumeMixer({
         const nextMuted = val > 0 && cur.muted ? false : cur.muted;
         appVolumes.set(app.id, { volume: val, muted: nextMuted });
         const eff = Math.round(getAppVolumeState(app.id).effectiveVolume * 100);
-        row.querySelector('.vol-pct').textContent = nextMuted ? '已静音' : `${Math.round(val * 100)}% (实际 ${eff}%)`;
-        muteBtn.textContent = nextMuted ? '🔇' : '🔈';
+        pctSpan.textContent = nextMuted ? '已静音' : `${Math.round(val * 100)}% (实际 ${eff}%)`;
+        applyIcon(muteBtn, nextMuted ? 'volumeMute' : 'volumeLow', { size: 14 });
         pushToApp(app.id);
         schedulePersistApp(app.id);
       });

@@ -231,3 +231,58 @@ await app.start();
   await monitor.forceKillApp('heavy-app');
   assert.equal(killCalledFor, 'heavy-app');
 });
+
+test('正常关闭心跳解绑 + cacheDir 统计与不含缓存备份隔离', async (t) => {
+  const env = await createTempEnv();
+  t.after(() => env.cleanup());
+
+  const appDir = writeTempAppDir(path.join(env.tempDir, 'cache-iso-app'), {
+    'manifest.json': JSON.stringify({
+      id: 'cache-iso-app',
+      name: '缓存隔离测试',
+      version: '1.0.0',
+      entry: 'index.html',
+      permissions: {
+        required: [
+          { id: 'ui.window', reason: '界面' },
+          { id: 'storage.private', reason: '数据' },
+        ],
+      },
+    }),
+    'index.html': '<h1>ok</h1>',
+  });
+  await fetch(`${env.url}/api/apps/install`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ sourcePath: appDir }),
+  });
+
+  // 心跳上报 -> 正常关闭 untrack -> monitor 中不再残留告警
+  await fetch(`${env.url}/api/apps/cache-iso-app/heartbeat`, { method: 'POST', headers: JSON_HEADERS, body: '{}' });
+  const delHb = await fetch(`${env.url}/api/apps/cache-iso-app/heartbeat`, { method: 'DELETE' });
+  assert.equal(delHb.status, 200);
+  const monSnap = await (await fetch(`${env.url}/api/monitor/resources`)).json();
+  assert.equal(monSnap.apps.some((a) => a.appId === 'cache-iso-app' && a.heartbeat), false);
+
+  // 写入私有数据与大量临时缓存，验证 includeCache: false 备份排除 cache/ 且保留 storage/
+  await fetch(`${env.url}/api/apps/cache-iso-app/storage/user_key`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ value: '重要数据' }),
+  });
+  const appCacheDir = path.join(env.dataDir, 'cache', 'cache-iso-app', 'media');
+  fs.mkdirSync(appCacheDir, { recursive: true });
+  fs.writeFileSync(path.join(appCacheDir, 'ep1.mp4'), Buffer.alloc(1024, 1));
+
+  const cacheStats = await (await fetch(`${env.url}/api/cache`)).json();
+  const statItem = cacheStats.apps.find((a) => a.appId === 'cache-iso-app');
+  assert.ok(statItem && statItem.bytes >= 1024);
+
+  const exportNoCache = await (await fetch(`${env.url}/api/backup/export`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ includeCache: false }),
+  })).json();
+  const entryNames = (exportNoCache.entries || []).map((e) => e.name || e);
+  assert.equal(entryNames.some((n) => String(n).startsWith('cache/')), false);
+});

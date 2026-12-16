@@ -4,6 +4,7 @@ import {
   ensureDir,
   getDirSizeBytes,
   readJsonSafe,
+  readJsonStrict,
   removeDirSafe,
   resolveSafePath,
   writeJsonAtomic
@@ -119,6 +120,7 @@ export function createStorageManager({ dataDir } = {}) {
   const storageBaseDir = path.join(dataDir, 'storage');
   const cacheBaseDir = path.join(dataDir, 'cache');
   const windowStatePath = path.join(dataDir, 'window-state.json');
+  const appVolumesPath = path.join(dataDir, 'app-volumes.json');
 
   function getKvPath(appId) {
     assertAppId(appId);
@@ -137,13 +139,17 @@ export function createStorageManager({ dataDir } = {}) {
   }
 
   function readKvMap(appId) {
-    const raw = readJsonSafe(getKvPath(appId), {});
+    const { exists, data: raw } = readJsonStrict(getKvPath(appId));
     const safeObj = Object.create(null);
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      for (const [k, v] of Object.entries(raw)) {
-        if (!FORBIDDEN_KEYS.has(k)) {
-          safeObj[k] = v;
-        }
+    if (!exists) {
+      return safeObj;
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw createStorageError('STORAGE_CORRUPTED', `应用 ${appId} 的存储索引结构损坏，已阻止读取以免覆盖原始数据`, 500);
+    }
+    for (const [k, v] of Object.entries(raw)) {
+      if (!FORBIDDEN_KEYS.has(k)) {
+        safeObj[k] = v;
       }
     }
     return safeObj;
@@ -282,6 +288,88 @@ export function createStorageManager({ dataDir } = {}) {
     return next;
   }
 
+  function getAllAppVolumes() {
+    const raw = readJsonSafe(appVolumesPath, {});
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  }
+
+  function getAppVolume(appId) {
+    assertAppId(appId);
+    const all = getAllAppVolumes();
+    const entry = Object.hasOwn(all, appId) ? all[appId] : null;
+    if (!entry || typeof entry !== 'object') {
+      return { volume: 1, muted: false };
+    }
+    const vol = typeof entry.volume === 'number' && Number.isFinite(entry.volume)
+      ? Math.min(1, Math.max(0, entry.volume))
+      : 1;
+    return { volume: vol, muted: Boolean(entry.muted) };
+  }
+
+  function setAppVolume(appId, patch = {}) {
+    assertAppId(appId);
+    const all = getAllAppVolumes();
+    const current = getAppVolume(appId);
+    const next = {
+      volume: typeof patch.volume === 'number' && Number.isFinite(patch.volume)
+        ? Math.min(1, Math.max(0, patch.volume))
+        : current.volume,
+      muted: typeof patch.muted === 'boolean' ? patch.muted : current.muted,
+      updatedAt: new Date().toISOString(),
+    };
+    all[appId] = next;
+    writeJsonAtomic(appVolumesPath, all);
+    return { volume: next.volume, muted: next.muted };
+  }
+
+  function getCacheLimitBytes(appId, configStore) {
+    const cfg = configStore?.get?.() || {};
+    const mb = cfg?.perAppCacheLimitsMb?.[appId] ?? cfg?.cacheLimitMbPerApp ?? 512;
+    const num = Number(mb);
+    return Number.isFinite(num) && num > 0 ? Math.round(num * 1024 * 1024) : null;
+  }
+
+  function enforceCacheQuota(appId, limitBytes, { keepFilePath = null } = {}) {
+    const cacheRoot = getCacheRoot(appId);
+    if (typeof limitBytes !== 'number' || !Number.isFinite(limitBytes) || limitBytes < 0) {
+      return { evicted: [], totalBytes: getDirSizeBytes(cacheRoot) };
+    }
+    const resolvedKeep = keepFilePath ? path.resolve(keepFilePath) : null;
+    if (resolvedKeep && fs.existsSync(resolvedKeep)) {
+      const keepSize = fs.statSync(resolvedKeep).size;
+      if (keepSize > limitBytes) {
+        try {
+          fs.unlinkSync(resolvedKeep);
+          pruneEmptyParentDirs(resolvedKeep, cacheRoot);
+        } catch {
+          // ignore
+        }
+        throw createStorageError(
+          'CACHE_LIMIT_EXCEEDED',
+          `缓存文件大小 (${keepSize} B) 超过单应用上限 (${limitBytes} B)`,
+          400
+        );
+      }
+    }
+
+    const entries = collectCacheEntries(cacheRoot);
+    let total = entries.reduce((sum, item) => sum + item.size, 0);
+    const evicted = [];
+    for (const item of entries) {
+      if (total <= limitBytes) break;
+      if (resolvedKeep && path.resolve(item.filePath) === resolvedKeep) continue;
+      try {
+        fs.unlinkSync(item.filePath);
+        pruneEmptyParentDirs(item.filePath, cacheRoot);
+        total -= item.size;
+        evicted.push({ path: item.relPath, bytes: item.size });
+      } catch {
+        // Best-effort eviction
+      }
+    }
+    return { evicted, totalBytes: total };
+  }
+
   function getCacheStats(appId, limitBytes = null) {
     const cacheRoot = getCacheRoot(appId);
     const bytes = getDirSizeBytes(cacheRoot);
@@ -402,6 +490,14 @@ export function createStorageManager({ dataDir } = {}) {
       }
     }
 
+    if (fs.existsSync(appVolumesPath)) {
+      const vols = getAllAppVolumes();
+      if (Object.hasOwn(vols, appId)) {
+        delete vols[appId];
+        writeJsonAtomic(appVolumesPath, vols);
+      }
+    }
+
     return { deleted: true, appId };
   }
 
@@ -417,6 +513,11 @@ export function createStorageManager({ dataDir } = {}) {
     getWindowState,
     setWindowState,
     getAllWindowStates,
+    getAppVolume,
+    setAppVolume,
+    getAllAppVolumes,
+    getCacheLimitBytes,
+    enforceCacheQuota,
     getCacheStats,
     listAllCacheStats,
     writeCacheFile,

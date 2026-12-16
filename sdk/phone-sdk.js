@@ -41,6 +41,8 @@ function createSdkInstance() {
   const pending = new Map();
   const eventListeners = new Map();
   const boundMediaElements = new Set();
+  const mediaHookedElements = new WeakSet();
+  const beforeCloseHandlers = new Set();
 
   const volumeState = {
     masterVolume: 1,
@@ -49,6 +51,8 @@ function createSdkInstance() {
     appMuted: false,
     effectiveVolume: 1,
   };
+  let volumeSynced = false;
+  let volumeSyncPromise = null;
 
   function computeEffectiveVolume(state) {
     if (state.masterMuted || state.appMuted) return 0;
@@ -60,6 +64,15 @@ function createSdkInstance() {
 
   function applyVolumeToElement(el) {
     if (!el) return;
+    if (!volumeSynced) {
+      try {
+        el.volume = 0;
+        el.muted = true;
+      } catch {
+        // 忽略只读或尚未挂载完成的媒体元素错误
+      }
+      return;
+    }
     const effective = computeEffectiveVolume(volumeState);
     const muted = Boolean(volumeState.masterMuted || volumeState.appMuted);
     try {
@@ -70,7 +83,26 @@ function createSdkInstance() {
     }
   }
 
+  function attachMediaPlaybackListeners(el) {
+    if (!el || mediaHookedElements.has(el) || typeof el.addEventListener !== 'function') return;
+    mediaHookedElements.add(el);
+    const reportState = (playing) => {
+      postToHost({
+        channel: CHANNEL,
+        type: 'event',
+        event: 'audioPlaybackChanged',
+        appId: context.appId,
+        instanceToken: context.instanceToken,
+        payload: { playing: Boolean(playing) },
+      });
+    };
+    el.addEventListener('play', () => reportState(true));
+    el.addEventListener('pause', () => reportState(false));
+    el.addEventListener('ended', () => reportState(false));
+  }
+
   function syncVolumeState(next = {}) {
+    volumeSynced = true;
     if (typeof next.masterVolume === 'number') volumeState.masterVolume = clampVolume(next.masterVolume);
     if (typeof next.masterMuted === 'boolean') volumeState.masterMuted = next.masterMuted;
     if (typeof next.appVolume === 'number') volumeState.appVolume = clampVolume(next.appVolume);
@@ -86,6 +118,34 @@ function createSdkInstance() {
     for (const el of boundMediaElements) {
       applyVolumeToElement(el);
     }
+  }
+
+  function syncVolume() {
+    if (typeof window === 'undefined' || !context.appId) {
+      volumeSynced = true;
+      return Promise.resolve({ ...volumeState, effectiveVolume: computeEffectiveVolume(volumeState) });
+    }
+    if (!volumeSyncPromise) {
+      volumeSyncPromise = rpcCall('audio.getVolumeState', {})
+        .then((res) => {
+          if (res && typeof res === 'object') {
+            syncVolumeState(res);
+          } else {
+            volumeSynced = true;
+            for (const el of boundMediaElements) applyVolumeToElement(el);
+          }
+          return { ...volumeState, effectiveVolume: computeEffectiveVolume(volumeState) };
+        })
+        .catch(() => {
+          volumeSynced = true;
+          for (const el of boundMediaElements) applyVolumeToElement(el);
+          return { ...volumeState, effectiveVolume: computeEffectiveVolume(volumeState) };
+        })
+        .finally(() => {
+          volumeSyncPromise = null;
+        });
+    }
+    return volumeSyncPromise;
   }
 
   function dispatchEvent(eventName, payload) {
@@ -148,6 +208,43 @@ function createSdkInstance() {
         );
       } else if (data.event === 'volumeChanged' && data.payload) {
         syncVolumeState(data.payload);
+      } else if (data.event === 'flushRequest') {
+        const requestId = data.payload?.requestId || null;
+        const reason = data.payload?.reason || 'close';
+        dispatchEvent(data.event, data.payload);
+        Promise.allSettled(
+          Array.from(beforeCloseHandlers).map((fn) => Promise.resolve().then(() => fn({ reason })))
+        ).then((settled) => {
+          let ok = true;
+          let error = '';
+          let canExport = false;
+          for (const item of settled) {
+            if (item.status === 'rejected') {
+              ok = false;
+              error = item.reason?.message || String(item.reason || '保存失败');
+              break;
+            }
+            const val = item.value;
+            if (val === false || (val && typeof val === 'object' && val.ok === false)) {
+              ok = false;
+              error = (val && typeof val === 'object' && val.error) ? String(val.error) : '未保存内容写入失败';
+              if (val && typeof val === 'object' && val.canExport) canExport = true;
+              break;
+            }
+          }
+          postToHost(
+            {
+              channel: CHANNEL,
+              type: 'event',
+              event: 'flushAck',
+              appId: context.appId,
+              instanceToken: context.instanceToken,
+              payload: { requestId, ok, error, canExport },
+            },
+            event.source
+          );
+        });
+        return;
       }
       dispatchEvent(data.event, data.payload);
     }
@@ -155,6 +252,9 @@ function createSdkInstance() {
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('message', handleMessage);
+    if (context.appId) {
+      void syncVolume().catch(() => {});
+    }
   }
 
   function rpcCall(method, params = {}) {
@@ -208,8 +308,19 @@ function createSdkInstance() {
       setFullscreen(enabled) {
         return rpcCall('ui.setFullscreen', { enabled: Boolean(enabled) });
       },
-      openPipVideo({ src, title, currentTime } = {}) {
-        return rpcCall('ui.openPipVideo', { src, title, currentTime });
+      openPipVideo({ src, title, subtitle, currentTime, playbackRate, paused, muted } = {}) {
+        return rpcCall('ui.openPipVideo', {
+          src,
+          title,
+          subtitle,
+          currentTime,
+          playbackRate,
+          paused,
+          muted,
+        });
+      },
+      updatePipVideo(patch = {}) {
+        return rpcCall('ui.updatePipVideo', patch);
       },
       closePipVideo() {
         return rpcCall('ui.closePipVideo', {});
@@ -229,11 +340,19 @@ function createSdkInstance() {
       listKeys() {
         return rpcCall('storage.listKeys', {});
       },
-      writeFile(relPath, contentBase64OrText) {
-        return rpcCall('storage.writeFile', { relPath, content: contentBase64OrText });
+      listFiles(relDir = '') {
+        return rpcCall('storage.listFiles', { relDir });
       },
-      readFile(relPath) {
-        return rpcCall('storage.readFile', { relPath });
+      writeFile(relPath, contentBase64OrText, options = {}) {
+        const encoding = typeof options === 'string' ? options : (options?.encoding || 'utf8');
+        return rpcCall('storage.writeFile', { relPath, content: contentBase64OrText, encoding });
+      },
+      readFile(relPath, options = {}) {
+        const encoding = typeof options === 'string' ? options : (options?.encoding || 'utf8');
+        return rpcCall('storage.readFile', { relPath, encoding });
+      },
+      deleteFile(relPath) {
+        return rpcCall('storage.deleteFile', { relPath });
       },
     },
 
@@ -258,6 +377,23 @@ function createSdkInstance() {
       },
       notify({ title, body } = {}) {
         return rpcCall('lifecycle.notify', { title, body });
+      },
+      onBeforeClose(handler) {
+        if (typeof handler !== 'function') {
+          throw new TypeError('onBeforeClose 需要传入函数');
+        }
+        beforeCloseHandlers.add(handler);
+        return () => beforeCloseHandlers.delete(handler);
+      },
+      notifyReady() {
+        postToHost({
+          channel: CHANNEL,
+          type: 'event',
+          event: 'appReady',
+          appId: context.appId,
+          instanceToken: context.instanceToken,
+          payload: { ts: Date.now() },
+        });
       },
     },
 
@@ -372,6 +508,7 @@ function createSdkInstance() {
           throw new Error('bindMediaElement 需要传入 audio 或 video DOM 元素');
         }
         boundMediaElements.add(audioOrVideoEl);
+        attachMediaPlaybackListeners(audioOrVideoEl);
         applyVolumeToElement(audioOrVideoEl);
         return () => {
           boundMediaElements.delete(audioOrVideoEl);
@@ -383,6 +520,7 @@ function createSdkInstance() {
       getVolumeState() {
         return { ...volumeState, effectiveVolume: computeEffectiveVolume(volumeState) };
       },
+      syncVolume,
       _syncVolumeState: syncVolumeState,
     },
 

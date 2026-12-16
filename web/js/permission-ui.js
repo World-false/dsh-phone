@@ -3,6 +3,8 @@
  * 原生 ES Module，零第三方依赖。
  */
 
+import { applyIcon, iconSvg } from './icons.js';
+
 const RISK_META = Object.freeze({
   low: { id: 'low', label: '低风险权限', dotClass: 'perm-risk-dot--low' },
   medium: { id: 'medium', label: '中风险权限', dotClass: 'perm-risk-dot--medium' },
@@ -15,6 +17,25 @@ const POLICY_LABELS = Object.freeze({
   allow: '默认允许',
   ask: '每次询问',
   deny: '默认拒绝',
+});
+
+const RUNTIME_ONCE_POLICY_COPY = Object.freeze({
+  'lifecycle.background': {
+    buttonLabel: '本次运行期间允许',
+    scopeHint: '选择“本次运行期间允许”仅在本次运行期间生效，关闭应用或撤权后自动失效；切回桌面或最小化手机期间保持有效。',
+  },
+  'dsh.quickButton': {
+    buttonLabel: '本次运行期间允许',
+    scopeHint: '选择“本次运行期间允许”仅在本次运行期间挂载快捷按钮并响应点击，关闭应用或撤权后自动摘除。',
+  },
+  'lifecycle.alarm': {
+    buttonLabel: '仅允许本次提醒',
+    scopeHint: '选择“仅允许本次提醒”仅放行当前这一次定时提醒，触发后或关闭应用、撤权后自动失效。',
+  },
+  'ui.pip': {
+    buttonLabel: '本次小窗期间允许',
+    scopeHint: '选择“本次小窗期间允许”仅对当前悬浮小窗播放有效，关闭小窗、关闭应用或撤权后自动失效。',
+  },
 });
 
 function createEl(tag, className, text) {
@@ -175,6 +196,7 @@ export function renderThreeTierPermissionTree({
   declaredPermissions = null,
   states = {},
   mode = 'appSettings',
+  inheritedMap = null,
   onChange,
   openTiers: externalOpenTiers = null,
   openCategories: externalOpenCategories = null,
@@ -247,7 +269,9 @@ export function renderThreeTierPermissionTree({
       if (requestedCount === 0) headerBtn.disabled = true;
 
       const titleWrap = createEl('div', 'perm-tier-title-wrap');
-      titleWrap.appendChild(createEl('span', 'perm-chevron', '▶'));
+      const tierChev = createEl('span', 'perm-chevron');
+      applyIcon(tierChev, 'chevronRight', { size: 12 });
+      titleWrap.appendChild(tierChev);
       titleWrap.appendChild(createEl('span', `perm-risk-dot ${tier.meta.dotClass}`));
       titleWrap.appendChild(createEl('span', 'perm-tier-title', tier.meta.label));
       headerBtn.appendChild(titleWrap);
@@ -329,7 +353,9 @@ export function renderThreeTierPermissionTree({
 
           const catToggleBtn = createEl('button', 'perm-cat-toggle-btn');
           catToggleBtn.type = 'button';
-          catToggleBtn.appendChild(createEl('span', 'perm-chevron', '▶'));
+          const catChev = createEl('span', 'perm-chevron');
+          applyIcon(catChev, 'chevronRight', { size: 12 });
+          catToggleBtn.appendChild(catChev);
 
           const catInfo = createEl('div', 'perm-cat-info');
           const catNameRow = createEl('div', 'perm-cat-name-row');
@@ -396,9 +422,11 @@ export function renderThreeTierPermissionTree({
             const allAllowed = allowedInCat === permissions.length;
             const catSwitch = createEl(
               'button',
-              `perm-state-btn ${allAllowed ? 'perm-state-btn--allow' : 'perm-state-btn--deny'}`,
-              allAllowed ? '✓ 整项已开' : '整项开启'
+              `perm-state-btn ${allAllowed ? 'perm-state-btn--allow' : 'perm-state-btn--deny'}`
             );
+            catSwitch.innerHTML = allAllowed
+              ? `${iconSvg('check', { size: 12 })}<span>整项已开</span>`
+              : '<span>整项开启</span>';
             catSwitch.type = 'button';
             catSwitch.title = allAllowed ? '点击关闭这一大项里的全部权限' : '点击允许这一大项里的全部权限';
             catSwitch.addEventListener('click', () => {
@@ -448,6 +476,16 @@ export function renderThreeTierPermissionTree({
                 )
               );
             }
+            if (inheritedMap && inheritedMap.has(perm.id)) {
+              const wasInherited = Boolean(inheritedMap.get(perm.id));
+              titleRow.appendChild(
+                createEl(
+                  'span',
+                  `perm-tag ${wasInherited ? 'perm-tag--inherited' : 'perm-tag--added'}`,
+                  wasInherited ? '已保留' : '新增权限'
+                )
+              );
+            }
             itemInfo.appendChild(titleRow);
             itemInfo.appendChild(createEl('div', 'perm-item-desc', perm.description || ''));
 
@@ -472,13 +510,13 @@ export function renderThreeTierPermissionTree({
               mainBtn.type = 'button';
               if (state === 'allow') {
                 mainBtn.classList.add('perm-state-btn--allow');
-                mainBtn.textContent = '✓ 已允许';
+                mainBtn.innerHTML = `${iconSvg('check', { size: 12 })}<span>已允许</span>`;
               } else if (state === 'ask') {
                 mainBtn.classList.add('perm-state-btn--ask');
-                mainBtn.textContent = '! 未允许(用时问)';
+                mainBtn.innerHTML = `${iconSvg('alertTriangle', { size: 12 })}<span>用时问</span>`;
               } else {
                 mainBtn.classList.add('perm-state-btn--deny');
-                mainBtn.textContent = '✕ 已拒绝';
+                mainBtn.innerHTML = `${iconSvg('close', { size: 12 })}<span>已拒绝</span>`;
               }
               mainBtn.title = state === 'allow' ? '点击改为拒绝' : '点击改为允许';
               mainBtn.addEventListener('click', () => {
@@ -585,9 +623,13 @@ function buildInitialInstallStates(inspectResult, catalog, defaultPermissions) {
   }
 
   if (previewPerms.length > 0) {
+    const isUpgrade = Boolean(inspectResult?.isUpgrade);
     for (const item of previewPerms) {
       const explicit = defaultPermissions?.[item.id];
-      if (explicit === 'allow' || explicit === 'ask' || explicit === 'deny') {
+      if (isUpgrade && item.inherited && (item.defaultState === 'allow' || item.defaultState === 'ask' || item.defaultState === 'deny')) {
+        // 覆盖升级时，旧版本已有权限选择优先保留，不被全局默认值重置
+        states[item.id] = item.defaultState;
+      } else if (explicit === 'allow' || explicit === 'ask' || explicit === 'deny') {
         states[item.id] = explicit;
       } else if (item.defaultState === 'allow' || item.defaultState === 'ask' || item.defaultState === 'deny') {
         states[item.id] = item.defaultState;
@@ -644,9 +686,13 @@ export function openInstallModal({
   const isUpgrade = Boolean(inspectResult?.isUpgrade);
   const decisions = buildInitialInstallStates(inspectResult, catalog, defaultPermissions);
   let promptAfterDeny =
-    typeof defaultPermissions?.promptAfterDenyDefault === 'boolean'
-      ? defaultPermissions.promptAfterDenyDefault
-      : true;
+    isUpgrade && typeof inspectResult?.existingPromptAfterDeny === 'boolean'
+      ? inspectResult.existingPromptAfterDeny
+      : typeof inspectResult?.preview?.promptAfterDeny === 'boolean'
+        ? inspectResult.preview.promptAfterDeny
+        : typeof defaultPermissions?.promptAfterDenyDefault === 'boolean'
+          ? defaultPermissions.promptAfterDenyDefault
+          : true;
 
   const backdrop = createEl('div', 'perm-modal-backdrop');
   const modal = createEl('div', 'perm-modal');
@@ -674,8 +720,9 @@ export function openInstallModal({
   );
   header.appendChild(titleGroup);
 
-  const closeBtn = createEl('button', 'perm-modal-close', '×');
+  const closeBtn = createEl('button', 'perm-modal-close');
   closeBtn.type = 'button';
+  applyIcon(closeBtn, 'close', { size: 16 });
   closeBtn.setAttribute('aria-label', '关闭');
   header.appendChild(closeBtn);
   modal.appendChild(header);
@@ -791,11 +838,15 @@ export function openInstallModal({
   }
 
   const declaredSource = inspectResult?.preview?.permissions || manifest.permissions;
+  const inheritedMap = isUpgrade && Array.isArray(inspectResult?.preview?.permissions)
+    ? new Map(inspectResult.preview.permissions.map((p) => [p.id, Boolean(p.inherited)]))
+    : null;
   const treeCtrl = renderThreeTierPermissionTree({
     container: treeHost,
     catalog,
     declaredPermissions: declaredSource,
     states: decisions,
+    inheritedMap,
     mode: 'install',
     onChange(evt) {
       if (evt?.states) {
@@ -915,8 +966,9 @@ export function openRuntimePromptModal({ app, permissionMeta, onDecision } = {})
   );
   header.appendChild(titleGroup);
 
-  const closeBtn = createEl('button', 'perm-modal-close', '×');
+  const closeBtn = createEl('button', 'perm-modal-close');
   closeBtn.type = 'button';
+  applyIcon(closeBtn, 'close', { size: 16 });
   closeBtn.setAttribute('aria-label', '关闭');
   header.appendChild(closeBtn);
   modal.appendChild(header);
@@ -924,7 +976,9 @@ export function openRuntimePromptModal({ app, permissionMeta, onDecision } = {})
   const body = createEl('div', 'perm-modal-body');
 
   const appRow = createEl('div', 'perm-runtime-app');
-  appRow.appendChild(createEl('div', 'perm-runtime-badge', '🔐'));
+  const runtimeBadge = createEl('div', 'perm-runtime-badge');
+  applyIcon(runtimeBadge, permissionMeta?.risk === 'high' ? 'shieldAlert' : 'lock', { size: 18 });
+  appRow.appendChild(runtimeBadge);
   const appInfo = createEl('div', 'perm-item-info');
   appInfo.appendChild(createEl('div', 'perm-item-name', appName));
   appInfo.appendChild(
@@ -951,11 +1005,16 @@ export function openRuntimePromptModal({ app, permissionMeta, onDecision } = {})
   );
   permBox.appendChild(permTitleRow);
 
+  const oncePolicyCopy = RUNTIME_ONCE_POLICY_COPY[permId] || null;
+
   if (permissionMeta?.description) {
     permBox.appendChild(createEl('div', 'perm-item-desc', permissionMeta.description));
   }
   if (reason) {
     permBox.appendChild(createEl('div', 'perm-item-reason', `应用说明：${reason}`));
+  }
+  if (oncePolicyCopy?.scopeHint) {
+    permBox.appendChild(createEl('div', 'perm-item-desc', oncePolicyCopy.scopeHint));
   }
   body.appendChild(permBox);
 
@@ -977,12 +1036,19 @@ export function openRuntimePromptModal({ app, permissionMeta, onDecision } = {})
   const actionsWrap = createEl('div', 'perm-runtime-actions');
   const btnRow = createEl('div', 'perm-runtime-btn-row');
 
-  const onceBtn = createEl('button', 'perm-btn perm-btn--primary', '本次允许');
+  const onceBtn = createEl(
+    'button',
+    'perm-btn perm-btn--primary',
+    oncePolicyCopy?.buttonLabel || '本次允许'
+  );
   onceBtn.type = 'button';
+  onceBtn.dataset.decision = 'allow_once';
   const alwaysBtn = createEl('button', 'perm-btn perm-btn--success', '始终允许');
   alwaysBtn.type = 'button';
+  alwaysBtn.dataset.decision = 'allow_always';
   const denyBtn = createEl('button', 'perm-btn perm-btn--danger', '拒绝');
   denyBtn.type = 'button';
+  denyBtn.dataset.decision = 'deny';
 
   btnRow.appendChild(onceBtn);
   btnRow.appendChild(alwaysBtn);
@@ -1025,6 +1091,6 @@ export function openRuntimePromptModal({ app, permissionMeta, onDecision } = {})
   document.addEventListener('keydown', onKeyDown);
   document.body.appendChild(backdrop);
 
-  promise.close = () => decide('deny');
+  promise.close = (reason = 'cancel') => decide(reason);
   return promise;
 }

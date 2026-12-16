@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -5,6 +6,14 @@ import { readJsonSafe, resolveSafePath, writeJsonAtomic } from './utils/fs-safe.
 
 const VALID_STATES = new Set(['allow', 'deny', 'ask']);
 const APP_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+const ONE_TIME_GRANT_TTL_MS = 120000;
+const SESSION_SCOPED_GRANTS = new Map([
+  ['net.mediaProxy', 30],
+  ['backend.fetch', 30],
+  ['system.localBackend', 30],
+  ['files.pickSingle', 3],
+  ['storage.private', 4],
+]);
 
 function createPermError(code, message, extra = {}) {
   const err = new Error(message);
@@ -60,6 +69,59 @@ export function createPermissionEngine({ dataDir, configStore, catalog } = {}) {
   const resolvedCatalog = catalog || loadDefaultCatalog();
   const { permMap, catMap } = buildCatalogIndex(resolvedCatalog);
   const permsDir = path.join(dataDir, 'permissions');
+  const oneTimeGrants = new Map();
+
+  function pruneExpiredGrants() {
+    const now = Date.now();
+    for (const [token, grant] of oneTimeGrants.entries()) {
+      if (grant.expiresAt <= now || grant.remainingUses <= 0) {
+        oneTimeGrants.delete(token);
+      }
+    }
+  }
+
+  function issueOneTimeGrant(appId, permissionId, maxUsesOverride = null) {
+    pruneExpiredGrants();
+    const token = `grant_${crypto.randomBytes(12).toString('hex')}`;
+    const maxUses =
+      typeof maxUsesOverride === 'number' && maxUsesOverride > 0
+        ? maxUsesOverride
+        : SESSION_SCOPED_GRANTS.get(permissionId) || 1;
+    oneTimeGrants.set(token, {
+      appId,
+      permissionId,
+      remainingUses: maxUses,
+      expiresAt: Date.now() + ONE_TIME_GRANT_TTL_MS,
+    });
+    return token;
+  }
+
+  function clearAppOneTimeGrants(appId, permissionId = null) {
+    for (const [token, grant] of oneTimeGrants.entries()) {
+      if (grant.appId === appId && (!permissionId || grant.permissionId === permissionId)) {
+        oneTimeGrants.delete(token);
+      }
+    }
+  }
+
+  function verifyOneTimeGrant(token, appId, permissionId, { consume = true } = {}) {
+    if (!token || typeof token !== 'string') return false;
+    pruneExpiredGrants();
+    const grant = oneTimeGrants.get(token);
+    if (!grant) return false;
+    if (grant.appId !== appId || grant.permissionId !== permissionId) return false;
+    if (grant.expiresAt <= Date.now() || grant.remainingUses <= 0) {
+      oneTimeGrants.delete(token);
+      return false;
+    }
+    if (consume) {
+      grant.remainingUses -= 1;
+      if (grant.remainingUses <= 0) {
+        oneTimeGrants.delete(token);
+      }
+    }
+    return true;
+  }
 
   function getPermFilePath(appId) {
     if (typeof appId !== 'string' || !APP_ID_PATTERN.test(appId)) {
@@ -184,10 +246,13 @@ export function createPermissionEngine({ dataDir, configStore, catalog } = {}) {
     };
   }
 
-  function buildInstallPreview(manifest) {
+  function buildInstallPreview(manifest, existingRecord = null) {
     const validated = validateManifestPermissions(manifest);
+    const hasExisting = Boolean(existingRecord && typeof existingRecord === 'object');
+    const existingPerms = hasExisting && existingRecord.permissions ? existingRecord.permissions : {};
     const allItems = [...validated.required, ...validated.optional].map((item) => {
-      const defaultState = computeDefaultState(item.catalog);
+      const hasPrior = hasExisting && VALID_STATES.has(existingPerms[item.id]);
+      const defaultState = hasPrior ? existingPerms[item.id] : computeDefaultState(item.catalog);
       return {
         id: item.id,
         name: item.catalog.name,
@@ -201,6 +266,8 @@ export function createPermissionEngine({ dataDir, configStore, catalog } = {}) {
         required: item.required,
         reason: item.reason,
         defaultState,
+        inherited: hasPrior,
+        isNew: hasExisting && !hasPrior,
         highlightRed: item.catalog.risk === 'high'
       };
     });
@@ -211,12 +278,18 @@ export function createPermissionEngine({ dataDir, configStore, catalog } = {}) {
       medium: allItems.filter((i) => i.risk === 'medium').length,
       high: allItems.filter((i) => i.risk === 'high').length,
       requiredCount: validated.required.length,
-      optionalCount: validated.optional.length
+      optionalCount: validated.optional.length,
+      inheritedCount: allItems.filter((i) => i.inherited).length,
+      newCount: allItems.filter((i) => i.isNew).length
     };
 
     return {
       appId: manifest.id,
       appName: manifest.name,
+      isUpgrade: hasExisting,
+      promptAfterDeny: hasExisting && typeof existingRecord.promptAfterDeny === 'boolean'
+        ? existingRecord.promptAfterDeny
+        : getDefaultPromptAfterDeny(),
       permissions: allItems,
       summary
     };
@@ -339,6 +412,7 @@ export function createPermissionEngine({ dataDir, configStore, catalog } = {}) {
     };
 
     writeJsonAtomic(permFile, record);
+    clearAppOneTimeGrants(appId);
     return buildPermissionResponse(appId, manifest, record);
   }
 
@@ -421,10 +495,15 @@ export function createPermissionEngine({ dataDir, configStore, catalog } = {}) {
     };
 
     writeJsonAtomic(permFile, record);
+    for (const permId of Object.keys(updates)) {
+      if (nextPermissions[permId] !== 'allow') {
+        clearAppOneTimeGrants(appId, permId);
+      }
+    }
     return buildPermissionResponse(appId, manifest, record);
   }
 
-  function checkPermission(appId, manifest, permissionId) {
+  function checkPermission(appId, manifest, permissionId, options = {}) {
     if (typeof permissionId !== 'string' || !permMap.has(permissionId)) {
       return {
         allowed: false,
@@ -456,6 +535,23 @@ export function createPermissionEngine({ dataDir, configStore, catalog } = {}) {
       return {
         allowed: true,
         state: 'allow',
+        shouldPrompt: false,
+        code: null,
+        permissionId,
+        promptAfterDeny: current.promptAfterDeny
+      };
+    }
+
+    if (
+      options?.grantToken &&
+      verifyOneTimeGrant(options.grantToken, appId, permissionId, {
+        consume: options.consumeGrant !== false,
+      })
+    ) {
+      return {
+        allowed: true,
+        state,
+        grantUsed: true,
         shouldPrompt: false,
         code: null,
         permissionId,
@@ -514,11 +610,13 @@ export function createPermissionEngine({ dataDir, configStore, catalog } = {}) {
     const currentState = current.permissions[permissionId];
 
     if (decision === 'allow_once' || decision === 'once') {
+      const grantToken = issueOneTimeGrant(appId, permissionId);
       return {
         allowed: true,
         decision: 'allow_once',
         permissionId,
         state: currentState,
+        grantToken,
         promptAfterDeny: current.promptAfterDeny
       };
     }
@@ -567,6 +665,7 @@ export function createPermissionEngine({ dataDir, configStore, catalog } = {}) {
   }
 
   function deleteAppPermissions(appId) {
+    clearAppOneTimeGrants(appId);
     const permFile = getPermFilePath(appId);
     if (fs.existsSync(permFile)) {
       fs.unlinkSync(permFile);
@@ -583,6 +682,8 @@ export function createPermissionEngine({ dataDir, configStore, catalog } = {}) {
     updateAppPermissions,
     checkPermission,
     recordPromptDecision,
+    issueOneTimeGrant,
+    clearAppOneTimeGrants,
     deleteAppPermissions
   };
 }

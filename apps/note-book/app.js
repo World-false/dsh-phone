@@ -1,11 +1,12 @@
 /**
- * DSH 小手机样本应用：便签（note-book）
+ * DSH 小手机内置应用：便签（note-book v1.1.0）
  * 纯原生 ES Module，零第三方依赖，源码明文可读。
  */
 
 const STORAGE_KEY_NOTES = 'notes_v1';
 const STORAGE_KEY_PREFS = 'prefs_v1';
 const QUICK_BUTTON_ID = 'quick-note';
+const AUTOSAVE_DELAY_MS = 200;
 
 function createNoteId() {
   return `note_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
@@ -24,7 +25,7 @@ function buildStarterNotes() {
         '1. 新建、编辑、置顶、搜索与删除便签',
         '2. 导入或导出单个 .md / .txt 文件',
         '3. 一键复制正文，或填入 DSH 输入框（绝不自动发送）',
-        '4. 在上方挂载“记一条便签”到 DSH 快捷栏',
+        '4. 在右上角挂载“记一条便签”到 DSH 快捷栏',
         '5. 把便签内容发送给小手机里的其他应用',
       ].join('\n'),
       tags: ['指南', '示例'],
@@ -46,11 +47,7 @@ function buildStarterNotes() {
 
 function isPermissionError(err) {
   const code = err?.code || '';
-  return (
-    code === 'PERMISSION_DENIED' ||
-    code === 'USER_REJECTED_SILENT' ||
-    code === 'NOT_DECLARED'
-  );
+  return code === 'PERMISSION_DENIED' || code === 'USER_REJECTED_SILENT' || code === 'NOT_DECLARED';
 }
 
 function formatTime(ts) {
@@ -79,20 +76,55 @@ function sanitizeFileBase(title) {
   return cleaned || '未命名便签';
 }
 
+function mergeDraftsIntoDiskNotes(diskNotes, localNotes) {
+  const merged = Array.isArray(diskNotes) ? diskNotes.map((n) => ({ ...n })) : [];
+  const byId = new Map(merged.map((n) => [n.id, n]));
+  let changed = false;
+
+  for (const draft of localNotes || []) {
+    if (!draft || !draft._tempDraft) continue;
+    const cleanDraft = { ...draft };
+    delete cleanDraft._tempDraft;
+    const existing = byId.get(cleanDraft.id);
+    if (!existing) {
+      merged.unshift(cleanDraft);
+      byId.set(cleanDraft.id, cleanDraft);
+      changed = true;
+    } else if (
+      existing.title !== cleanDraft.title ||
+      existing.content !== cleanDraft.content
+    ) {
+      cleanDraft.id = createNoteId();
+      merged.unshift(cleanDraft);
+      byId.set(cleanDraft.id, cleanDraft);
+      changed = true;
+    }
+  }
+  return { notes: merged, changed };
+}
+
 function main() {
   const sdk = window.PhoneSDK;
-  if (!sdk) {
-    return;
-  }
+  if (!sdk) return;
 
   const state = {
     notes: [],
     selectedId: null,
     searchQuery: '',
-    storageAvailable: true,
+    loadState: 'loading', // 'loading' | 'ready' | 'permission_denied' | 'load_error'
+    loadedFromStorage: false,
+    storageAvailable: false,
     quickButtonMounted: false,
+    quickButtonTemporary: false,
     saveTimer: null,
     dirty: false,
+    writeSeq: 0,
+    editRev: 0,
+    savedRev: 0,
+    inFlightSave: null,
+    lastDeleted: null,
+    pendingQuickActions: [],
+    pendingSharedData: [],
   };
 
   const els = {
@@ -101,17 +133,19 @@ function main() {
     storageWarning: document.getElementById('storage-warning'),
     storageWarningText: document.getElementById('storage-warning-text'),
     btnRetryStorage: document.getElementById('btn-retry-storage'),
+    btnExportUnsaved: document.getElementById('btn-export-unsaved'),
     btnBackList: document.getElementById('btn-back-list'),
     btnNewNote: document.getElementById('btn-new-note'),
     btnEmptyNew: document.getElementById('btn-empty-new'),
     btnMountQuick: document.getElementById('btn-mount-quick'),
     btnImportFile: document.getElementById('btn-import-file'),
     quickDot: document.getElementById('quick-btn-dot'),
-    quickStatus: document.getElementById('quick-btn-status'),
+    quickLabel: document.getElementById('quick-btn-label'),
     searchInput: document.getElementById('search-input'),
     noteCount: document.getElementById('note-count'),
     noteList: document.getElementById('note-list'),
     editorEmpty: document.getElementById('editor-empty'),
+    editorEmptyText: document.getElementById('editor-empty-text'),
     editorCard: document.getElementById('editor-card'),
     noteTitle: document.getElementById('note-title'),
     noteTags: document.getElementById('note-tags'),
@@ -131,12 +165,40 @@ function main() {
     toastHost: document.getElementById('toast-host'),
   };
 
-  function showToast(message, isError = false) {
+  const recentToastMap = new Map();
+
+  function showToast(message, isError = false, action = null) {
+    const text = String(message || '').trim();
+    if (!text) return;
+    const key = `${isError ? 'err' : 'info'}:${text}`;
+    const existing = Array.from(els.toastHost.children).find((el) => el.dataset.toastKey === key);
+    const lastAt = recentToastMap.get(key) || 0;
+    if (!action && (existing || (isError && Date.now() - lastAt < 1800))) {
+      return;
+    }
+    if (isError) {
+      for (const oldErr of els.toastHost.querySelectorAll('.nb-toast.is-error')) oldErr.remove();
+    }
+    recentToastMap.set(key, Date.now());
     const item = document.createElement('div');
     item.className = `nb-toast${isError ? ' is-error' : ''}`;
-    item.textContent = message;
+    item.dataset.toastKey = key;
+    const span = document.createElement('span');
+    span.textContent = text;
+    item.appendChild(span);
+    if (action && typeof action.onClick === 'function') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'nb-toast-undo';
+      btn.textContent = action.label || '撤销';
+      btn.addEventListener('click', () => {
+        item.remove();
+        action.onClick();
+      });
+      item.appendChild(btn);
+    }
     els.toastHost.appendChild(item);
-    setTimeout(() => item.remove(), 2600);
+    setTimeout(() => item.remove(), action ? 4600 : 2600);
   }
 
   function showDegradeHint(text) {
@@ -153,19 +215,20 @@ function main() {
   }
 
   function applyTheme(theme) {
-    const mode = theme === 'dark' ? 'dark' : 'light';
-    document.documentElement.setAttribute('data-theme', mode);
+    document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
   }
 
   function updateQuickButtonUi() {
     els.quickDot.classList.toggle('is-online', state.quickButtonMounted);
-    els.quickStatus.textContent = state.quickButtonMounted
-      ? 'DSH 快捷入口：“记一条便签”已挂载'
-      : 'DSH 快捷入口：未挂载';
-    els.btnMountQuick.textContent = state.quickButtonMounted
-      ? '✓ 已挂载快捷按钮'
-      : '挂载“记一条便签”';
     els.btnMountQuick.classList.toggle('is-mounted', state.quickButtonMounted);
+    els.quickLabel.textContent = state.quickButtonMounted
+      ? (state.quickButtonTemporary ? '本次速记' : '已挂载')
+      : '速记';
+    els.btnMountQuick.title = state.quickButtonMounted
+      ? (state.quickButtonTemporary
+        ? 'DSH 快捷按钮已挂载（仅本次运行有效），点击重新同步'
+        : 'DSH 快捷按钮已挂载，点击重新同步')
+      : '挂载“记一条便签”到 DSH 快捷栏';
   }
 
   function getSelectedNote() {
@@ -180,36 +243,36 @@ function main() {
         note.title || '',
         note.content || '',
         Array.isArray(note.tags) ? note.tags.join(' ') : '',
-      ]
-        .join('\n')
-        .toLowerCase();
+      ].join('\n').toLowerCase();
       return hay.includes(kw);
     });
     return filtered.sort((a, b) => {
-      if (Boolean(a.pinned) !== Boolean(b.pinned)) {
-        return a.pinned ? -1 : 1;
-      }
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
       return (b.updatedAt || 0) - (a.updatedAt || 0);
     });
   }
 
   function updateWindowTitle(note) {
     const title = note && note.title ? `便签 · ${note.title}` : '便签';
-    sdk.ui.setTitle(title).catch(() => {
-      // 若 ui.window 被关闭，静默保留页内标题
-    });
+    sdk.ui.setTitle(title).catch(() => {});
   }
 
   function renderList() {
     const list = getSortedFilteredNotes();
-    els.noteCount.textContent = `${list.length} 条`;
+    els.noteCount.textContent = `${list.length}`;
     els.noteList.innerHTML = '';
 
     if (list.length === 0) {
       const empty = document.createElement('li');
       empty.className = 'nb-note-item';
       empty.style.cursor = 'default';
-      empty.textContent = state.searchQuery ? '没有匹配的便签' : '暂无便签，点击右上角“+ 新建”';
+      if (state.loadState === 'permission_denied') {
+        empty.textContent = '存储未授权，未读取已有便签；可先“新建”临时记录，授权后会自动合并原记录。';
+      } else if (state.loadState === 'load_error') {
+        empty.textContent = '读取存储失败，点击上方“授权并同步”重试。';
+      } else {
+        empty.textContent = state.searchQuery ? '没有匹配的便签' : '暂无便签，点击右上角“新建”';
+      }
       els.noteList.appendChild(empty);
       return;
     }
@@ -221,10 +284,15 @@ function main() {
 
       const head = document.createElement('div');
       head.className = 'nb-note-item-head';
-
+      if (note.pinned) {
+        const pin = document.createElement('span');
+        pin.className = 'nb-note-pin-badge';
+        pin.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M14.5 4.5l5 5-2 2-1.5-.5-3.5 3.5.5 3-1.5 1.5-3.5-3.5-4 4-.5-.5 4-4-3.5-3.5 1.5-1.5 3 .5 3.5-3.5-.5-1.5 2-2z"/></svg>';
+        head.appendChild(pin);
+      }
       const titleSpan = document.createElement('span');
       titleSpan.className = 'nb-note-item-title';
-      titleSpan.textContent = `${note.pinned ? '📌 ' : ''}${note.title || '未命名便签'}`;
+      titleSpan.textContent = note.title || '未命名便签';
       head.appendChild(titleSpan);
 
       const preview = document.createElement('div');
@@ -234,13 +302,14 @@ function main() {
 
       const foot = document.createElement('div');
       foot.className = 'nb-note-item-foot';
-
       const tagSpan = document.createElement('span');
       if (Array.isArray(note.tags) && note.tags.length > 0) {
         tagSpan.className = 'nb-tag-chip';
         tagSpan.textContent = note.tags[0];
+      } else if (note._tempDraft) {
+        tagSpan.className = 'nb-tag-chip';
+        tagSpan.textContent = '临时草稿';
       }
-
       const timeSpan = document.createElement('span');
       timeSpan.textContent = formatTime(note.updatedAt || note.createdAt);
 
@@ -258,6 +327,11 @@ function main() {
     if (!note) {
       els.editorCard.classList.add('hidden');
       els.editorEmpty.classList.remove('hidden');
+      if (state.loadState === 'permission_denied') {
+        els.editorEmptyText.textContent = '存储权限尚未允许，恢复权限后会保留你原有的全部便签';
+      } else {
+        els.editorEmptyText.textContent = '选择一条便签开始阅读或记录';
+      }
       updateWindowTitle(null);
       return;
     }
@@ -279,7 +353,7 @@ function main() {
     els.noteStats.textContent = `${chars} 字 · ${lines} 行`;
   }
 
-  function selectNote(noteId, { openEditorPane = false } = {}) {
+  function selectNote(noteId, { openEditorPane = false, savePref = true } = {}) {
     state.selectedId = noteId;
     if (openEditorPane) {
       els.workspace.dataset.pane = 'editor';
@@ -287,16 +361,73 @@ function main() {
     }
     renderList();
     renderEditor();
+    if (savePref && state.loadedFromStorage) {
+      void persistPrefs();
+    }
   }
 
-  async function persistNotes({ immediate = false } = {}) {
+  function updateStorageBanner(err = null) {
+    if (state.loadState === 'ready' && !state.dirty) {
+      els.storageWarning.classList.add('hidden');
+      return;
+    }
+    if (state.loadState === 'corrupted') {
+      els.storageWarningText.textContent = '检测到已有便签数据格式异常，已暂停自动保存以防覆盖原数据；可先导出当前内容。';
+      els.btnRetryStorage.textContent = '重试读取';
+      els.storageWarning.classList.remove('hidden');
+      return;
+    }
+    els.btnRetryStorage.textContent = state.loadedFromStorage ? '重试保存' : '授权并同步';
+    if (state.loadState === 'permission_denied') {
+      els.storageWarningText.textContent = err?.code === 'USER_REJECTED_SILENT'
+        ? '私有存储已设为静默拒绝，未加载原有便签。可在设置开启后点右侧按钮安全合并。'
+        : '私有存储尚未授权，仅暂存临时编辑；恢复授权后会自动合并原便签，绝不覆盖旧记录。';
+      els.storageWarning.classList.remove('hidden');
+      return;
+    }
+    if (state.loadState === 'load_error') {
+      els.storageWarningText.textContent = '读取本地便签失败，为防误覆盖已暂停自动写入，请点击右侧重试读取。';
+      els.storageWarning.classList.remove('hidden');
+      return;
+    }
+    if (state.dirty) {
+      els.storageWarningText.textContent = err?.message
+        ? `保存失败（${err.message}），未落盘内容暂存在当前页面中。`
+        : '最近保存遇到异常，未落盘内容保留在当前页面中。';
+      els.storageWarning.classList.remove('hidden');
+    }
+  }
+
+  async function persistNotes({ immediate = false, fromFlush = false } = {}) {
+    if (!state.loadedFromStorage) {
+      // 未成功从磁盘读入原始数据前，绝不直接写入 notes_v1，防止覆盖磁盘已有便签
+      if (!fromFlush) {
+        state.editRev += 1;
+        state.dirty = true;
+      }
+      setSaveStatus(state.loadState === 'corrupted' ? '数据异常' : state.loadState === 'permission_denied' ? '仅内存暂存' : '等待同步');
+      updateStorageBanner();
+      return {
+        ok: false,
+        error: state.loadState === 'corrupted'
+          ? '已有便签格式异常，已停止覆盖写入'
+          : '私有存储尚未授权或未完成同步',
+        canExport: true,
+      };
+    }
+
+    if (!fromFlush) {
+      state.editRev += 1;
+      state.dirty = true;
+    }
+
     if (!immediate) {
       setSaveStatus('待保存...');
       if (state.saveTimer) clearTimeout(state.saveTimer);
       state.saveTimer = setTimeout(() => {
-        persistNotes({ immediate: true });
-      }, 360);
-      return;
+        void persistNotes({ immediate: true, fromFlush: true });
+      }, AUTOSAVE_DELAY_MS);
+      return { ok: true, pending: true };
     }
 
     if (state.saveTimer) {
@@ -304,44 +435,184 @@ function main() {
       state.saveTimer = null;
     }
 
-    try {
-      await sdk.storage.set(STORAGE_KEY_NOTES, {
-        initialized: true,
-        notes: state.notes,
-      });
-      state.storageAvailable = true;
-      state.dirty = false;
-      els.storageWarning.classList.add('hidden');
-      setSaveStatus('已保存');
-    } catch (err) {
-      state.storageAvailable = false;
-      state.dirty = true;
-      setSaveStatus('仅内存暂存');
-      if (isPermissionError(err)) {
-        els.storageWarningText.textContent =
-          err.code === 'USER_REJECTED_SILENT'
-            ? '私有存储已被设为静默拒绝，当前内容仅暂存在内存。请到手机设置页开启存储权限。'
-            : '私有存储尚未授权，当前内容暂存在内存中，授权后可自动落盘保存。';
-        els.storageWarning.classList.remove('hidden');
-      } else {
-        showToast(`保存失败：${err.message}`, true);
+    if (state.inFlightSave) {
+      const res = await state.inFlightSave;
+      if (state.dirty || state.savedRev < state.editRev) {
+        return persistNotes({ immediate: true, fromFlush: true });
       }
+      return res;
     }
+
+    if (!state.dirty && state.savedRev >= state.editRev) {
+      return { ok: true };
+    }
+
+    state.inFlightSave = (async () => {
+      try {
+        while (state.savedRev < state.editRev || state.dirty) {
+          const targetRev = Math.max(state.editRev, state.savedRev + 1);
+          state.editRev = targetRev;
+          state.writeSeq += 1;
+          const snapshot = state.notes.map((n) => {
+            const clean = { ...n };
+            delete clean._tempDraft;
+            return clean;
+          });
+          setSaveStatus('保存中...');
+          await sdk.storage.set(STORAGE_KEY_NOTES, {
+            initialized: true,
+            notes: snapshot,
+          });
+          state.storageAvailable = true;
+          state.savedRev = targetRev;
+          if (state.savedRev >= state.editRev) {
+            state.dirty = false;
+            setSaveStatus('已保存');
+            els.storageWarning.classList.add('hidden');
+            break;
+          }
+        }
+        return { ok: true };
+      } catch (err) {
+        state.storageAvailable = false;
+        state.dirty = true;
+        if (isPermissionError(err)) {
+          state.loadState = 'permission_denied';
+          setSaveStatus('仅内存暂存');
+          updateStorageBanner(err);
+        } else {
+          setSaveStatus('保存失败');
+          updateStorageBanner(err);
+          showToast(`保存失败：${err.message}`, true);
+        }
+        return { ok: false, error: err?.message || '写入失败', canExport: true };
+      } finally {
+        state.inFlightSave = null;
+      }
+    })();
+
+    return state.inFlightSave;
+  }
+
+  async function flushPendingSave() {
+    if (state.saveTimer) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
+      return persistNotes({ immediate: true, fromFlush: true });
+    }
+    if (state.inFlightSave) {
+      const res = await state.inFlightSave;
+      if (state.dirty || state.savedRev < state.editRev) {
+        return persistNotes({ immediate: true, fromFlush: true });
+      }
+      return res;
+    }
+    if (state.dirty || state.savedRev < state.editRev) {
+      return persistNotes({ immediate: true, fromFlush: true });
+    }
+    return { ok: true };
   }
 
   async function persistPrefs() {
-    if (!state.storageAvailable) return;
+    if (!state.storageAvailable || !state.loadedFromStorage) return;
     try {
       await sdk.storage.set(STORAGE_KEY_PREFS, {
-        quickButtonMounted: state.quickButtonMounted,
+        quickButtonMounted: Boolean(state.quickButtonMounted && !state.quickButtonTemporary),
         selectedId: state.selectedId,
       });
     } catch {
-      // 偏好写入失败不影响核心便签功能
+      // 忽略偏好写入异常
     }
   }
 
-  function createNewNote({ title = '', content = '', tags = [], openEditor = true } = {}) {
+  let activeStorageSync = null;
+
+  async function syncStorageFromDisk({ seedIfEmpty = true } = {}) {
+    if (activeStorageSync) {
+      return activeStorageSync;
+    }
+    activeStorageSync = (async () => {
+    try {
+      const saved = await sdk.storage.get(STORAGE_KEY_NOTES);
+      const localDrafts = state.notes.filter((n) => n._tempDraft);
+
+      if (saved === undefined || saved === null) {
+        // 真正的首次使用：不存在既有 notes_v1 才写入欢迎示例
+        state.notes = seedIfEmpty ? buildStarterNotes() : [];
+        if (localDrafts.length > 0) {
+          const merged = mergeDraftsIntoDiskNotes(state.notes, localDrafts);
+          state.notes = merged.notes;
+        }
+        state.loadedFromStorage = true;
+        state.loadState = 'ready';
+        state.storageAvailable = true;
+        await persistNotes({ immediate: true });
+      } else if (saved && typeof saved === 'object' && !Array.isArray(saved) && Array.isArray(saved.notes)) {
+        // 合法既有结构（包含合法空列表 notes: []，绝不回填示例便签）
+        const merged = mergeDraftsIntoDiskNotes(saved.notes, localDrafts);
+        state.notes = merged.notes;
+        state.loadedFromStorage = true;
+        state.loadState = 'ready';
+        state.storageAvailable = true;
+        if (merged.changed) {
+          await persistNotes({ immediate: true });
+        } else {
+          state.dirty = false;
+          setSaveStatus('已同步');
+          els.storageWarning.classList.add('hidden');
+        }
+      } else {
+        // 已有但结构异常/不兼容的数据：严格保护原数据不被示例数据或自动保存覆盖
+        state.loadedFromStorage = false;
+        state.loadState = 'corrupted';
+        state.storageAvailable = false;
+        setSaveStatus('数据异常');
+        updateStorageBanner();
+        renderList();
+        renderEditor();
+        return false;
+      }
+
+      const loadedPrefs = await sdk.storage.get(STORAGE_KEY_PREFS).catch(() => null);
+      if (loadedPrefs && typeof loadedPrefs.quickButtonMounted === 'boolean') {
+        state.quickButtonMounted = loadedPrefs.quickButtonMounted;
+      }
+
+      const sorted = getSortedFilteredNotes();
+      const currentValid = state.notes.some((n) => n.id === state.selectedId);
+      if (!currentValid) {
+        const preferred = loadedPrefs?.selectedId;
+        const foundPref = sorted.find((n) => n.id === preferred);
+        state.selectedId = foundPref ? foundPref.id : sorted[0]?.id || null;
+      }
+
+      renderList();
+      renderEditor();
+      updateQuickButtonUi();
+      return true;
+    } catch (err) {
+      state.storageAvailable = false;
+      if (isPermissionError(err)) {
+        state.loadState = 'permission_denied';
+        setSaveStatus('未授权');
+      } else {
+        state.loadState = 'load_error';
+        setSaveStatus('读取失败');
+      }
+      updateStorageBanner(err);
+      renderList();
+      renderEditor();
+      return false;
+    }
+    })();
+    try {
+      return await activeStorageSync;
+    } finally {
+      activeStorageSync = null;
+    }
+  }
+
+  function createNewNote({ title = '', content = '', tags = [], openEditor = true, immediateSave = false } = {}) {
     const now = Date.now();
     const note = {
       id: createNoteId(),
@@ -352,9 +623,12 @@ function main() {
       createdAt: now,
       updatedAt: now,
     };
+    if (!state.loadedFromStorage) {
+      note._tempDraft = true;
+    }
     state.notes.unshift(note);
     selectNote(note.id, { openEditorPane: openEditor });
-    persistNotes({ immediate: false });
+    void persistNotes({ immediate: immediateSave });
     if (openEditor) {
       els.noteTitle.focus();
       els.noteTitle.select();
@@ -365,6 +639,8 @@ function main() {
   function deleteSelectedNote() {
     const note = getSelectedNote();
     if (!note) return;
+    const snapshot = { ...note };
+    state.lastDeleted = snapshot;
     state.notes = state.notes.filter((n) => n.id !== note.id);
     const remaining = getSortedFilteredNotes();
     state.selectedId = remaining[0]?.id || null;
@@ -374,38 +650,43 @@ function main() {
     }
     renderList();
     renderEditor();
-    persistNotes({ immediate: true });
-    showToast('已删除便签');
+    void persistNotes({ immediate: true });
+    showToast('已删除便签', false, {
+      label: '撤销',
+      onClick: () => {
+        if (!state.lastDeleted || state.lastDeleted.id !== snapshot.id) return;
+        state.notes.unshift(snapshot);
+        state.lastDeleted = null;
+        selectNote(snapshot.id, { openEditorPane: true });
+        void persistNotes({ immediate: true });
+        showToast('已恢复便签');
+      },
+    });
   }
 
   function getFormattedNoteText(note) {
-    const title = note.title?.trim() || '未命名便签';
-    const body = note.content || '';
-    return body ? `${title}\n\n${body}` : title;
+    const title = (note.title || '').trim();
+    const content = (note.content || '').trim();
+    return title ? `${title}\n\n${content}` : content;
   }
 
   function getMarkdownText(note) {
-    const title = note.title?.trim() || '未命名便签';
-    const tagsLine =
-      Array.isArray(note.tags) && note.tags.length > 0
-        ? `标签：${note.tags.join(', ')}\n\n`
-        : '';
-    return `# ${title}\n\n${tagsLine}${note.content || ''}\n`;
+    const title = (note.title || '未命名便签').trim();
+    const tags = Array.isArray(note.tags) && note.tags.length > 0 ? `\n标签：${note.tags.join(', ')}\n` : '';
+    return `# ${title}\n${tags}\n${note.content || ''}\n`;
   }
 
   function handlePermissionDegrade(permName, err, fallbackAdvice) {
-    if (err?.code === 'USER_REJECTED_SILENT') {
-      showDegradeHint(`“${permName}”处于静默拒绝状态：${fallbackAdvice}`);
-      showToast(`未授权${permName}`, true);
-      return;
+    const code = err?.code || '';
+    if (code === 'USER_REJECTED_SILENT') {
+      showDegradeHint(`${permName}已被静默拒绝。${fallbackAdvice}`);
+      showToast(`${permName}未授权（静默拒绝）`, true);
+    } else if (isPermissionError(err)) {
+      showDegradeHint(`${permName}未获授权：${fallbackAdvice}`);
+      showToast(`${permName}未授权`, true);
+    } else {
+      showToast(`${permName}失败：${err?.message || '未知错误'}`, true);
     }
-    if (err?.code === 'PERMISSION_DENIED') {
-      showDegradeHint(`你本次未允许“${permName}”：${fallbackAdvice}`);
-      showToast(`已取消${permName}`);
-      return;
-    }
-    showDegradeHint(`${permName}暂时不可用（${err?.message || '未知原因'}）：${fallbackAdvice}`);
-    showToast(`${permName}操作失败`, true);
   }
 
   async function handleCopyNote() {
@@ -415,12 +696,12 @@ function main() {
     try {
       await sdk.clipboard.writeText(text);
       hideDegradeHint();
-      showToast('已复制到剪贴板');
+      showToast('已复制到系统剪贴板');
     } catch (err) {
       handlePermissionDegrade(
         '写入剪贴板',
         err,
-        '可在设置中开启 clipboard.write，或直接在编辑框内全选按 Ctrl+C 复制。'
+        '可在设置开启 clipboard.write，或选中下方文字按 Ctrl+C 复制。'
       );
     }
   }
@@ -432,33 +713,43 @@ function main() {
     try {
       await sdk.dsh.fillInput(text);
       hideDegradeHint();
-      showToast('已填入 DSH 输入框（未发送，请自行确认发送）');
+      showToast('已填入 DSH 输入框（未发送，请自行确认）');
     } catch (err) {
       handlePermissionDegrade(
         '填入 DSH 输入框',
         err,
-        '可在设置页开启 dsh.fillInput，或先点击“一键复制”后手动粘贴到 DSH。'
+        '可在设置页开启 dsh.fillInput，或先点击“复制”后手动粘贴。'
       );
     }
   }
 
   async function handleMountQuickButton({ silentIfDenied = false } = {}) {
     try {
-      await sdk.dsh.registerQuickButton({
+      const res = await sdk.dsh.registerQuickButton({
         id: QUICK_BUTTON_ID,
         label: '记一条便签',
         icon: '📝',
       });
+      const isTemporary = Boolean(res?.temporary);
       state.quickButtonMounted = true;
+      state.quickButtonTemporary = isTemporary;
       updateQuickButtonUi();
-      persistPrefs();
+      if (!isTemporary) {
+        void persistPrefs();
+      }
       hideDegradeHint();
       if (!silentIfDenied) {
-        showToast('已向 DSH 挂载“记一条便签”快捷按钮');
+        showToast(
+          isTemporary
+            ? '已挂载“记一条便签”快捷按钮（本次运行期间有效）'
+            : '已向 DSH 挂载“记一条便签”快捷按钮'
+        );
       }
     } catch (err) {
       state.quickButtonMounted = false;
+      state.quickButtonTemporary = false;
       updateQuickButtonUi();
+      void persistPrefs();
       if (!silentIfDenied) {
         handlePermissionDegrade(
           '挂载 DSH 快捷按钮',
@@ -474,9 +765,7 @@ function main() {
       const picked = await sdk.files.pickSingle({
         accept: '.md,.txt,text/markdown,text/plain',
       });
-      if (!picked) {
-        return;
-      }
+      if (!picked) return;
       const rawText = await picked.text();
       const baseTitle = String(picked.name || '导入便签').replace(/\.(md|txt)$/i, '');
       createNewNote({
@@ -484,6 +773,7 @@ function main() {
         content: rawText,
         tags: ['导入'],
         openEditor: true,
+        immediateSave: true,
       });
       hideDegradeHint();
       showToast(`已导入：${picked.name}`);
@@ -515,8 +805,8 @@ function main() {
       const base = sanitizeFileBase(note.title);
       box.innerHTML = `
         <h3>导出当前便签</h3>
-        <p class="nb-modal-desc">选择导出格式并确认文件名（需要你手动确认保存位置）。</p>
-        <input id="export-name" class="nb-modal-input" type="text" value="${base}.md" />
+        <p class="nb-modal-desc">选择导出格式并确认文件名（需手动确认保存位置）。</p>
+        <input id="export-name" class="nb-modal-input" type="text" />
         <div class="nb-modal-presets">
           <button type="button" class="nb-ghost-btn" data-ext="md">Markdown (.md)</button>
           <button type="button" class="nb-ghost-btn" data-ext="txt">纯文本 (.txt)</button>
@@ -528,6 +818,7 @@ function main() {
       `;
 
       const nameInput = box.querySelector('#export-name');
+      nameInput.value = `${base}.md`;
       for (const btn of box.querySelectorAll('[data-ext]')) {
         btn.addEventListener('click', () => {
           const ext = btn.dataset.ext;
@@ -543,18 +834,14 @@ function main() {
         const content = isTxt ? getFormattedNoteText(note) : getMarkdownText(note);
         close();
         try {
-          await sdk.files.saveSingle({
-            suggestedName,
-            content,
-            encoding: 'utf8',
-          });
+          await sdk.files.saveSingle({ suggestedName, content, encoding: 'utf8' });
           hideDegradeHint();
           showToast(`已导出：${suggestedName}`);
         } catch (err) {
           handlePermissionDegrade(
             '手选单文件保存',
             err,
-            '可在设置开启 files.saveSingle，或使用“一键复制”手动备份。'
+            '可在设置开启 files.saveSingle，或使用“复制”手动备份。'
           );
         }
       });
@@ -567,16 +854,16 @@ function main() {
 
     openModal((box, close) => {
       box.innerHTML = `
-        <h3>传给小手机内其他应用</h3>
-        <p class="nb-modal-desc">把当前便签内容发送到目标应用（若对方未运行会先暂存，打开后自动投递）。</p>
+        <h3>传给小手机其他应用</h3>
+        <p class="nb-modal-desc">将便签发送给目标应用（若对方未运行会暂存，打开后自动投递）。</p>
         <div class="nb-modal-presets">
-          <button type="button" class="nb-ghost-btn" data-target="music">🎵 音乐 (music)</button>
-          <button type="button" class="nb-ghost-btn" data-target="hongguo">🎬 红果 (hongguo)</button>
+          <button type="button" class="nb-ghost-btn" data-target="music">音乐 (music)</button>
+          <button type="button" class="nb-ghost-btn" data-target="hongguo">红果 (hongguo)</button>
         </div>
         <input id="share-target-id" class="nb-modal-input" type="text" value="music" placeholder="输入目标应用 ID" />
         <div class="nb-modal-actions">
           <button type="button" class="nb-ghost-btn" data-act="cancel">取消</button>
-          <button type="button" class="nb-primary-btn" data-act="send">立即发送</button>
+          <button type="button" class="nb-primary-btn" data-act="send">发送</button>
         </div>
       `;
 
@@ -601,24 +888,60 @@ function main() {
             title: note.title || '未命名便签',
             content: note.content || '',
             tags: note.tags || [],
-            sentAt: Date.now(),
           };
-          const res = await sdk.apps.sendData(targetAppId, payload);
+          await sdk.apps.sendData(targetAppId, payload);
           hideDegradeHint();
-          if (res?.delivered) {
-            showToast(`已实时发送给 ${targetAppId}`);
-          } else {
-            showToast(`已放入 ${targetAppId} 待收队列，打开后将收到`);
-          }
+          showToast(`已发送给 ${targetAppId}`);
         } catch (err) {
           handlePermissionDegrade(
-            '跨应用传数据',
+            '跨应用传递数据',
             err,
-            '请确认目标应用已安装，并在设置中允许 apps.shareData。'
+            '可在设置开启 apps.shareData 后直接发送到其他应用。'
           );
         }
       });
     });
+  }
+
+  function applyQuickAction(ev) {
+    if (ev?.actionId && ev.actionId !== QUICK_BUTTON_ID) return;
+    const presetText = typeof ev?.payload?.text === 'string' ? ev.payload.text : '';
+    createNewNote({
+      title: `速记 ${formatTime(Date.now())}`,
+      content: presetText,
+      tags: ['DSH速记'],
+      openEditor: true,
+      immediateSave: true,
+    });
+    showToast('已创建 DSH 速记便签');
+  }
+
+  function applySharedData(ev) {
+    const raw = ev?.data;
+    if (!raw) return;
+    let title = '来自其他应用';
+    let content = '';
+    if (typeof raw === 'string') {
+      content = raw;
+    } else if (typeof raw === 'object') {
+      title = raw.title ? String(raw.title) : `来自 ${ev.fromAppId || '应用'}`;
+      content = raw.content ? String(raw.content) : JSON.stringify(raw, null, 2);
+    }
+    createNewNote({
+      title,
+      content,
+      tags: [ev?.fromAppId || '跨应用'],
+      openEditor: true,
+      immediateSave: true,
+    });
+    showToast(`已接收来自 ${ev?.fromAppId || '其他应用'} 的内容`);
+  }
+
+  function markDraftModified(note) {
+    note.updatedAt = Date.now();
+    if (!state.loadedFromStorage) {
+      note._tempDraft = true;
+    }
   }
 
   function bindUiEvents() {
@@ -626,12 +949,29 @@ function main() {
     els.btnEmptyNew.addEventListener('click', () => createNewNote());
 
     els.btnBackList.addEventListener('click', () => {
+      void flushPendingSave();
       els.workspace.dataset.pane = 'list';
       els.btnBackList.classList.add('hidden');
     });
 
-    els.btnRetryStorage.addEventListener('click', () => {
-      persistNotes({ immediate: true });
+    els.btnRetryStorage.addEventListener('click', async () => {
+      if (!state.loadedFromStorage) {
+        const ok = await syncStorageFromDisk({ seedIfEmpty: true });
+        if (ok) showToast('已读取并同步存储数据');
+      } else {
+        const res = await persistNotes({ immediate: true });
+        if (res?.ok) showToast('已重新保存便签');
+      }
+    });
+
+    els.btnExportUnsaved?.addEventListener('click', () => {
+      const target = getSelectedNote() || state.notes[0];
+      if (!target) {
+        showToast('当前没有可导出的便签内容', true);
+        return;
+      }
+      if (!state.selectedId) state.selectedId = target.id;
+      handleExportNote();
     });
 
     els.searchInput.addEventListener('input', () => {
@@ -643,39 +983,39 @@ function main() {
       const note = getSelectedNote();
       if (!note) return;
       note.title = els.noteTitle.value;
-      note.updatedAt = Date.now();
+      markDraftModified(note);
       renderList();
       updateWindowTitle(note);
-      persistNotes({ immediate: false });
+      void persistNotes({ immediate: false });
     });
 
     els.noteTags.addEventListener('input', () => {
       const note = getSelectedNote();
       if (!note) return;
       note.tags = parseTagsText(els.noteTags.value);
-      note.updatedAt = Date.now();
+      markDraftModified(note);
       renderList();
-      persistNotes({ immediate: false });
+      void persistNotes({ immediate: false });
     });
 
     els.noteContent.addEventListener('input', () => {
       const note = getSelectedNote();
       if (!note) return;
       note.content = els.noteContent.value;
-      note.updatedAt = Date.now();
+      markDraftModified(note);
       updateStats(note.content);
       renderList();
-      persistNotes({ immediate: false });
+      void persistNotes({ immediate: false });
     });
 
     els.btnPinNote.addEventListener('click', () => {
       const note = getSelectedNote();
       if (!note) return;
       note.pinned = !note.pinned;
-      note.updatedAt = Date.now();
+      markDraftModified(note);
       els.btnPinNote.classList.toggle('is-active', Boolean(note.pinned));
       renderList();
-      persistNotes({ immediate: true });
+      void persistNotes({ immediate: true });
     });
 
     els.btnDeleteNote.addEventListener('click', deleteSelectedNote);
@@ -691,124 +1031,90 @@ function main() {
       if (e.target === els.modalBackdrop) closeModal();
     });
 
-    for (const btn of document.querySelectorAll('[data-win-mode]')) {
-      btn.addEventListener('click', async () => {
-        const mode = btn.dataset.winMode;
-        try {
-          await sdk.ui.requestWindowMode(mode);
-        } catch {
-          showToast('窗口形态切换未获授权', true);
-        }
-      });
-    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) void flushPendingSave();
+    });
+    window.addEventListener('pagehide', () => {
+      void flushPendingSave();
+    });
   }
 
   function bindSdkEvents() {
     sdk.events.on('themeChanged', (payload) => {
-      if (payload?.theme) {
-        applyTheme(payload.theme);
-      }
+      if (payload?.theme) applyTheme(payload.theme);
     });
 
     sdk.events.on('permissionChanged', (payload) => {
-      if (payload?.permissionId === 'storage.private' && payload.state === 'allow' && state.dirty) {
-        persistNotes({ immediate: true });
+      if (payload?.permissionId === 'storage.private') {
+        if (payload.state === 'allow') {
+          if (!state.loadedFromStorage) {
+            void syncStorageFromDisk({ seedIfEmpty: true });
+          } else if (state.dirty) {
+            void persistNotes({ immediate: true });
+          }
+        } else {
+          state.storageAvailable = false;
+          state.loadState = 'permission_denied';
+          updateStorageBanner();
+          setSaveStatus('未授权');
+        }
       }
       if (payload?.permissionId === 'dsh.quickButton' && payload.state !== 'allow') {
         state.quickButtonMounted = false;
+        state.quickButtonTemporary = false;
         updateQuickButtonUi();
+        void persistPrefs();
       }
     });
 
     sdk.events.on('dshQuickActionClicked', (ev) => {
-      if (ev?.actionId && ev.actionId !== QUICK_BUTTON_ID) {
+      if (state.loadState === 'loading') {
+        state.pendingQuickActions.push(ev);
         return;
       }
-      const presetText = typeof ev?.payload?.text === 'string' ? ev.payload.text : '';
-      createNewNote({
-        title: `速记 ${formatTime(Date.now())}`,
-        content: presetText,
-        tags: ['DSH速记'],
-        openEditor: true,
-      });
-      showToast('已响应 DSH“记一条便签”快捷按钮');
+      applyQuickAction(ev);
     });
 
     sdk.events.on('appDataReceived', (ev) => {
-      const raw = ev?.data;
-      if (!raw) return;
-      let title = '来自其他应用';
-      let content = '';
-      if (typeof raw === 'string') {
-        content = raw;
-      } else if (typeof raw === 'object') {
-        title = raw.title ? String(raw.title) : `来自 ${ev.fromAppId || '应用'}`;
-        content = raw.content ? String(raw.content) : JSON.stringify(raw, null, 2);
+      if (state.loadState === 'loading') {
+        state.pendingSharedData.push(ev);
+        return;
       }
-      createNewNote({
-        title,
-        content,
-        tags: [ev?.fromAppId || '跨应用'],
-        openEditor: true,
-      });
-      showToast(`已接收来自 ${ev?.fromAppId || '其他应用'} 的内容`);
+      applySharedData(ev);
     });
+
+    if (typeof sdk.lifecycle?.onBeforeClose === 'function') {
+      sdk.lifecycle.onBeforeClose(() => flushPendingSave());
+    }
   }
 
   async function init() {
     bindUiEvents();
     bindSdkEvents();
 
-    // 1. 跟随深浅色外观（无权限时降级为默认浅色，不弹窗打扰）
     try {
       const appearance = await sdk.device.getAppearance();
-      if (appearance?.theme) {
-        applyTheme(appearance.theme);
-      }
+      if (appearance?.theme) applyTheme(appearance.theme);
     } catch {
       applyTheme('light');
     }
 
-    // 2. 读取私有存储中的便签与偏好
-    let loadedPrefs = null;
-    try {
-      const saved = await sdk.storage.get(STORAGE_KEY_NOTES);
-      if (saved && Array.isArray(saved.notes)) {
-        state.notes = saved.notes;
-      } else {
-        state.notes = buildStarterNotes();
-        await sdk.storage.set(STORAGE_KEY_NOTES, {
-          initialized: true,
-          notes: state.notes,
-        });
-      }
-      loadedPrefs = await sdk.storage.get(STORAGE_KEY_PREFS);
-      state.storageAvailable = true;
-      setSaveStatus('已同步');
-    } catch (err) {
-      state.storageAvailable = false;
-      state.notes = buildStarterNotes();
-      state.dirty = true;
-      setSaveStatus('内存模式');
-      if (isPermissionError(err)) {
-        els.storageWarning.classList.remove('hidden');
-      }
+    await syncStorageFromDisk({ seedIfEmpty: true });
+
+    while (state.pendingQuickActions.length > 0) {
+      applyQuickAction(state.pendingQuickActions.shift());
+    }
+    while (state.pendingSharedData.length > 0) {
+      applySharedData(state.pendingSharedData.shift());
     }
 
-    const sorted = getSortedFilteredNotes();
-    const preferredId = loadedPrefs?.selectedId;
-    const validPreferred = sorted.find((n) => n.id === preferredId);
-    state.selectedId = validPreferred ? validPreferred.id : sorted[0]?.id || null;
-
-    renderList();
-    renderEditor();
-
-    // 若上次已挂载过快捷按钮，静默尝试恢复挂载
-    if (loadedPrefs?.quickButtonMounted) {
+    if (state.quickButtonMounted) {
       await handleMountQuickButton({ silentIfDenied: true });
     } else {
       updateQuickButtonUi();
     }
+
+    sdk.lifecycle?.notifyReady?.();
   }
 
   init();

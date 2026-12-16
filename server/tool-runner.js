@@ -90,10 +90,23 @@ function execBinary(spec, args, { timeoutMs = 60000 } = {}) {
 
     const stdoutChunks = [];
     const stderrChunks = [];
+    let stdoutLen = 0;
+    let stderrLen = 0;
+    const MAX_LOG_BYTES = 4 * 1024 * 1024;
     let timedOut = false;
 
     const timer = setTimeout(() => {
       timedOut = true;
+      if (process.platform === 'win32' && child.pid) {
+        try {
+          spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+        } catch {
+          // ignore
+        }
+      }
       try {
         child.kill('SIGKILL');
       } catch {
@@ -101,8 +114,18 @@ function execBinary(spec, args, { timeoutMs = 60000 } = {}) {
       }
     }, timeoutMs);
 
-    child.stdout?.on('data', (c) => stdoutChunks.push(c));
-    child.stderr?.on('data', (c) => stderrChunks.push(c));
+    child.stdout?.on('data', (c) => {
+      if (stdoutLen < MAX_LOG_BYTES) {
+        stdoutChunks.push(c);
+        stdoutLen += c.length;
+      }
+    });
+    child.stderr?.on('data', (c) => {
+      if (stderrLen < MAX_LOG_BYTES) {
+        stderrChunks.push(c);
+        stderrLen += c.length;
+      }
+    });
 
     child.on('error', (err) => {
       clearTimeout(timer);
@@ -146,6 +169,8 @@ export function createToolRunner({
   dataDir,
   appManager,
   permissionEngine,
+  storageManager,
+  configStore,
   toolPaths = {},
   timeoutMs = 60000,
 } = {}) {
@@ -232,13 +257,26 @@ export function createToolRunner({
     };
   }
 
-  async function run(appId, params = {}, { pickedHandles } = {}) {
+  function enforceToolCacheQuota(appId, target) {
+    if (target.scope !== 'cache' || !storageManager?.enforceCacheQuota) return;
+    const limitBytes = storageManager.getCacheLimitBytes
+      ? storageManager.getCacheLimitBytes(appId, configStore)
+      : null;
+    if (typeof limitBytes === 'number' && limitBytes > 0) {
+      storageManager.enforceCacheQuota(appId, limitBytes, { keepFilePath: target.fullPath });
+    }
+  }
+
+  async function run(appId, params = {}, { pickedHandles, grantToken = null } = {}) {
     const app = await appManager.getApp(appId);
     if (!app) {
       throw createToolError('APP_NOT_FOUND', `应用不存在: ${appId}`, 404);
     }
 
-    const perm = await permissionEngine.checkPermission(appId, app.manifest, 'tools.mediaRun');
+    const perm = await permissionEngine.checkPermission(appId, app.manifest, 'tools.mediaRun', {
+      grantToken,
+      consumeGrant: true,
+    });
     if (!perm?.allowed) {
       throw createToolError(
         perm?.code || 'PERMISSION_DENIED',
@@ -302,6 +340,7 @@ export function createToolRunner({
         target.fullPath,
       ];
       await execBinary(resolvedPaths.ffmpeg, args, { timeoutMs });
+      enforceToolCacheQuota(appId, target);
       const bytes = fs.existsSync(target.fullPath) ? fs.statSync(target.fullPath).size : 0;
       return { action, outputScope: target.scope, outputPath: target.relPath, bytes };
     }
@@ -315,6 +354,7 @@ export function createToolRunner({
       const target = resolveOutputTarget(appId, params.outputName, format, outputScope);
       const args = ['-y', '-i', inputPath, '-vn', '-c:a', codec, target.fullPath];
       await execBinary(resolvedPaths.ffmpeg, args, { timeoutMs });
+      enforceToolCacheQuota(appId, target);
       const bytes = fs.existsSync(target.fullPath) ? fs.statSync(target.fullPath).size : 0;
       return { action, format, outputScope: target.scope, outputPath: target.relPath, bytes };
     }
@@ -341,6 +381,7 @@ export function createToolRunner({
       }
       args.push(target.fullPath);
       await execBinary(resolvedPaths.ffmpeg, args, { timeoutMs });
+      enforceToolCacheQuota(appId, target);
       const bytes = fs.existsSync(target.fullPath) ? fs.statSync(target.fullPath).size : 0;
       return { action, format, preset, outputScope: target.scope, outputPath: target.relPath, bytes };
     }
@@ -369,6 +410,7 @@ export function createToolRunner({
         target.fullPath,
       ];
       await execBinary(resolvedPaths.ffmpeg, args, { timeoutMs });
+      enforceToolCacheQuota(appId, target);
       const bytes = fs.existsSync(target.fullPath) ? fs.statSync(target.fullPath).size : 0;
       return { action, outputScope: target.scope, outputPath: target.relPath, bytes };
     }

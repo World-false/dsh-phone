@@ -1,18 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Drama Break">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">
   <defs>
-    <linearGradient id="bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#ff5d5d"/>
-      <stop offset="1" stop-color="#c61d4b"/>
+    <linearGradient id="hg-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ff6b4a"/>
+      <stop offset="55%" stop-color="#ef3e2d"/>
+      <stop offset="100%" stop-color="#b91c1c"/>
     </linearGradient>
-    <linearGradient id="sheen" x1="12" y1="8" x2="40" y2="40" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.42"/>
-      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    <radialGradient id="hg-glow" cx="0.25" cy="0.2" r="0.65">
+      <stop offset="0%" stop-color="#fde047" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#ef3e2d" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hg-card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#fff1ed" stop-opacity="0.90"/>
     </linearGradient>
   </defs>
-  <rect x="4" y="6" width="36" height="52" rx="10" fill="url(#bg)"/>
-  <rect x="4" y="6" width="36" height="52" rx="10" fill="url(#sheen)"/>
-  <circle cx="44" cy="42" r="16" fill="#ffffff"/>
-  <path d="M40 34.5v15a1.6 1.6 0 0 0 2.45 1.36l11.6-7.5a1.6 1.6 0 0 0 0-2.72l-11.6-7.5A1.6 1.6 0 0 0 40 34.5Z" fill="#c61d4b"/>
-  <path d="M12 33h12" stroke="#ffffff" stroke-opacity="0.55" stroke-width="3" stroke-linecap="round"/>
-  <path d="M12 24h20" stroke="#ffffff" stroke-opacity="0.35" stroke-width="3" stroke-linecap="round"/>
+  <rect x="0" y="0" width="96" height="96" rx="22" fill="url(#hg-bg)"/>
+  <rect x="0" y="0" width="96" height="96" rx="22" fill="url(#hg-glow)"/>
+  <rect x="1" y="1" width="94" height="94" rx="21" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.5"/>
+  <rect x="19" y="24" width="58" height="48" rx="14" fill="url(#hg-card)"/>
+  <path d="M42.5 38.2c0-2.1 2.3-3.4 4.1-2.3l16.2 9.8c1.7 1 1.7 3.5 0 4.6l-16.2 9.8c-1.8 1.1-4.1-.2-4.1-2.3V38.2z" fill="#dc2626"/>
+  <circle cx="28" cy="33" r="2.4" fill="#fb7185" fill-opacity="0.55"/>
+  <circle cx="68" cy="63" r="2.4" fill="#fb7185" fill-opacity="0.55"/>
 </svg>

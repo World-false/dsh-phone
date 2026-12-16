@@ -1,15 +1,15 @@
 {
   "id": "note-book",
   "name": "便签",
-  "version": "1.0.0",
-  "description": "轻量干净的个人便签本：支持本地私密存储、单文件导入导出、一键复制、填入 DSH 输入框、挂载快捷按钮及跨应用传数据。",
+  "version": "1.2.2",
+  "description": "轻量安静的个人便签本：支持本地私密存储、单文件导入导出、一键复制、填入 DSH 输入框、快捷速记及跨应用传递。",
   "category": "productivity",
   "entry": "index.html",
   "icon": "icon.svg",
   "window": {
     "defaultMode": "mini",
-    "minWidth": 300,
-    "minHeight": 460
+    "minWidth": 260,
+    "minHeight": 360
   },
   "permissions": {
     "required": [

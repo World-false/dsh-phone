@@ -11,6 +11,7 @@ import { createPipPlayer } from './pip-player.js';
 import { openInstallModal, openRuntimePromptModal } from './permission-ui.js';
 import { createSettingsView } from './settings-ui.js';
 import { createRpcHost } from './rpc-host.js';
+import { applyIcon } from './icons.js';
 
 function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
@@ -50,7 +51,14 @@ async function bootstrap() {
 
   const stageEl = document.getElementById('phone-stage');
   const frameEl = document.getElementById('phone-frame');
+  const headerEl = document.getElementById('phone-header');
   const btnCollapseShellEl = document.getElementById('btn-collapse-shell');
+  const btnWindowMaxEl = document.getElementById('btn-window-max');
+  const btnPresetCycleEl = document.getElementById('btn-preset-cycle');
+  const btnAppBackEl = document.getElementById('btn-app-back');
+  const btnAppFullscreenEl = document.getElementById('btn-app-fullscreen');
+  const btnAppCloseEl = document.getElementById('btn-app-close');
+  const btnSettingsCloseEl = document.getElementById('btn-settings-close');
   if (isEmbedded) {
     stageEl.classList.add('is-embedded');
     btnCollapseShellEl?.classList.remove('hidden');
@@ -70,7 +78,6 @@ async function bootstrap() {
   const volumePopoverEl = document.getElementById('volume-popover');
   const btnVolumeEl = document.getElementById('btn-volume');
   const btnThemeEl = document.getElementById('btn-theme');
-  const btnSettingsEl = document.getElementById('btn-settings');
   const clockEl = document.getElementById('status-clock');
   const dshPillEl = document.getElementById('dsh-status-pill');
   const dshTextEl = document.getElementById('dsh-status-text');
@@ -82,6 +89,19 @@ async function bootstrap() {
   const dockHomeEl = document.getElementById('dock-home');
   const dockRecentsEl = document.getElementById('dock-recents');
   const dockSettingsEl = document.getElementById('dock-settings');
+
+  // 装配统一矢量图标
+  applyIcon(btnAppBackEl, 'back', { size: 15 });
+  applyIcon(btnAppFullscreenEl, 'fullscreen', { size: 13 });
+  applyIcon(btnAppCloseEl, 'close', { size: 13 });
+  applyIcon(btnSettingsCloseEl, 'back', { size: 15 });
+  applyIcon(btnVolumeEl, 'volumeHigh', { size: 14 });
+  applyIcon(btnCollapseShellEl, 'minimize', { size: 13 });
+  applyIcon(btnWindowMaxEl, 'maximize', { size: 13 });
+  for (const icoEl of document.querySelectorAll('[data-dock-icon]')) {
+    applyIcon(icoEl, icoEl.dataset.dockIcon, { size: 14 });
+  }
+  applyIcon(document.getElementById('phone-drop-icon'), 'package', { size: 28 });
 
   let catalog = { riskLevels: [], categories: [] };
   let storedTabletBackdrop = true;
@@ -105,10 +125,22 @@ async function bootstrap() {
   let currentView = 'desktop';
   const activeAlarms = new Map();
 
+  const recentToastMap = new Map();
+
   function showToast(message, isError = false) {
+    const text = String(message || '').trim();
+    if (!text) return;
+    const key = `${isError ? 'err' : 'info'}:${text}`;
+    const existing = Array.from(toastHostEl.children).find((el) => el.dataset.toastKey === key && !el.classList.contains('is-leaving'));
+    const lastAt = recentToastMap.get(key) || 0;
+    if (existing || (isError && Date.now() - lastAt < 1800)) {
+      return;
+    }
+    recentToastMap.set(key, Date.now());
     const toast = document.createElement('div');
     toast.className = `shell-toast${isError ? ' is-error' : ''}`;
-    toast.textContent = message;
+    toast.dataset.toastKey = key;
+    toast.textContent = text;
     toastHostEl.appendChild(toast);
     setTimeout(() => {
       toast.classList.add('is-leaving');
@@ -139,8 +171,15 @@ async function bootstrap() {
   function applyTheme(theme) {
     const resolved = theme === 'dark' ? 'dark' : 'light';
     document.documentElement.setAttribute('data-theme', resolved);
-    btnThemeEl.textContent = resolved === 'dark' ? '☀' : '◐';
+    applyIcon(btnThemeEl, resolved === 'dark' ? 'sun' : 'moon', { size: 14 });
     btnThemeEl.title = resolved === 'dark' ? '切换浅色模式' : '切换深色模式';
+    if (isEmbedded && window.parent && window.parent !== window) {
+      try {
+        window.parent.postMessage({ type: 'dsh-phone:shell-theme', theme: resolved }, '*');
+      } catch {
+        // ignore
+      }
+    }
   }
 
   window.addEventListener('message', (event) => {
@@ -163,14 +202,14 @@ async function bootstrap() {
       btnVolumeEl.click();
       return;
     }
-    if (drawerEl && !drawerEl.classList.contains('hidden') && drawerEl.classList.contains('is-open')) {
-      drawerEl.classList.remove('is-open');
-      drawerEl.classList.add('hidden');
+    if (drawerEl && drawerEl.dataset.open === 'true') {
+      taskManager.setDrawerOpen(false);
       return;
     }
-    const settingsView = document.getElementById('view-settings');
-    if (settingsView && !settingsView.classList.contains('hidden')) {
-      document.getElementById('btn-settings-close')?.click();
+    const settingsViewEl = document.getElementById('view-settings');
+    if (settingsViewEl && !settingsViewEl.classList.contains('hidden')) {
+      taskManager.minimizeToHome();
+      switchView('desktop');
       return;
     }
     if (window.parent && window.parent !== window) {
@@ -178,19 +217,32 @@ async function bootstrap() {
     }
   });
 
-  function syncModeButtons(mode) {
+  function syncModeButtons(mode, winState) {
     for (const btn of frameEl.querySelectorAll('.mode-btn[data-mode]')) {
       btn.classList.toggle('is-active', btn.dataset.mode === mode);
+    }
+    if (btnPresetCycleEl) {
+      btnPresetCycleEl.textContent = mode === 'large' ? '中' : mode === 'tablet' ? '大' : '小';
+    }
+    if (btnWindowMaxEl && winState) {
+      const isMax = Boolean(winState.maximized);
+      applyIcon(btnWindowMaxEl, isMax ? 'restore' : 'maximize', { size: 13 });
+      btnWindowMaxEl.title = isMax ? '还原窗口大小与位置' : '最大化窗口';
+    }
+    if (btnAppFullscreenEl && winState) {
+      applyIcon(btnAppFullscreenEl, winState.fullscreen ? 'exitFullscreen' : 'fullscreen', { size: 13 });
     }
   }
 
   function switchView(nextView) {
     currentView = nextView;
+    frameEl.dataset.nav = nextView;
     viewDesktopEl.classList.toggle('hidden', nextView !== 'desktop');
     viewAppEl.classList.toggle('is-bg-stage', nextView !== 'app');
     viewSettingsEl.classList.toggle('hidden', nextView !== 'settings');
     dockHomeEl.classList.toggle('is-active', nextView === 'desktop');
     dockSettingsEl.classList.toggle('is-active', nextView === 'settings');
+    taskManager?.setViewMode?.(nextView);
     if (nextView === 'desktop') {
       desktop.render();
     } else if (nextView === 'settings') {
@@ -198,17 +250,196 @@ async function bootstrap() {
     }
   }
 
+  function normalizeChangedPermMap(payload = {}) {
+    const out = {};
+    const permMap = payload?.permissions?.permissions || {};
+    if (payload?.changedPermissions && typeof payload.changedPermissions === 'object') {
+      for (const [permId, st] of Object.entries(payload.changedPermissions)) {
+        if (st === 'allow' || st === 'ask' || st === 'deny') {
+          out[permId] = st;
+        }
+      }
+      return out;
+    }
+    if (payload?.permissionId && payload?.result?.state) {
+      out[payload.permissionId] = payload.result.state;
+      return out;
+    }
+    const rawPatch =
+      payload?.patch?.permissions && typeof payload.patch.permissions === 'object'
+        ? payload.patch.permissions
+        : payload?.patch;
+    if (rawPatch && typeof rawPatch === 'object') {
+      for (const [permId, val] of Object.entries(rawPatch)) {
+        if (permId === 'permissions' || permId === 'promptAfterDeny') continue;
+        const resolved = permMap[permId] ?? val;
+        if (resolved === 'allow' || resolved === 'ask' || resolved === 'deny') {
+          out[permId] = resolved;
+        }
+      }
+    }
+    return out;
+  }
+
+  function clearHostAlarmsForApp(appId, instanceToken = null) {
+    for (const [alarmKey, entry] of activeAlarms.entries()) {
+      if (entry?.appId === appId && (!instanceToken || entry.instanceToken === instanceToken)) {
+        entry.revoked = true;
+        clearTimeout(entry.timer);
+        activeAlarms.delete(alarmKey);
+      }
+    }
+  }
+
+  function clearAppAlarms(appId, instanceToken = null) {
+    clearHostAlarmsForApp(appId, instanceToken);
+    rpcHost?.clearAppAlarms?.(appId, instanceToken);
+  }
+
+  function clearAllAlarms() {
+    const seenApps = new Set();
+    for (const entry of activeAlarms.values()) {
+      entry.revoked = true;
+      if (entry?.timer) clearTimeout(entry.timer);
+      if (entry?.appId) seenApps.add(entry.appId);
+    }
+    activeAlarms.clear();
+    for (const appId of seenApps) {
+      rpcHost?.clearAppAlarms?.(appId);
+    }
+  }
+
+  const recentLocalPermPushes = new Map();
+  let refreshSeq = 0;
+
+  function markLocalPermPush(appId, permissionId, state) {
+    recentLocalPermPushes.set(`${appId}:${permissionId}`, { state, ts: Date.now() });
+  }
+
+  function consumeRecentLocalPermPush(appId, permissionId, state) {
+    const key = `${appId}:${permissionId}`;
+    const entry = recentLocalPermPushes.get(key);
+    if (!entry) return false;
+    recentLocalPermPushes.delete(key);
+    return entry.state === state && Date.now() - entry.ts < 5000;
+  }
+
+  function syncLocalAppPermissions(appId, permissionsObj) {
+    const app = getAppById(appId);
+    if (!app || !permissionsObj || typeof permissionsObj !== 'object') return;
+    app.permissions = permissionsObj;
+  }
+
+  function applyLocalPermissionDecision(appId, permissionId, recordRes) {
+    const app = getAppById(appId);
+    if (!app || !permissionId || !recordRes) return;
+    if (!app.permissions || typeof app.permissions !== 'object') {
+      app.permissions = { appId, permissions: {}, promptAfterDeny: true };
+    }
+    if (!app.permissions.permissions || typeof app.permissions.permissions !== 'object') {
+      app.permissions.permissions = {};
+    }
+    if (recordRes.state === 'allow' || recordRes.state === 'ask' || recordRes.state === 'deny') {
+      app.permissions.permissions[permissionId] = recordRes.state;
+    }
+    if (typeof recordRes.promptAfterDeny === 'boolean') {
+      app.permissions.promptAfterDeny = recordRes.promptAfterDeny;
+    }
+    if (recordRes.state !== 'allow') {
+      enforceClientPermissionSideEffects(appId, { [permissionId]: recordRes.state });
+    } else {
+      rpcHost?.revokeTemporaryPermission?.(appId, permissionId);
+      taskManager?.syncPermissionChange?.(appId, { [permissionId]: 'allow' });
+    }
+    if (recordRes.state === 'allow' || recordRes.state === 'ask' || recordRes.state === 'deny') {
+      markLocalPermPush(appId, permissionId, recordRes.state);
+      rpcHost?.pushEvent?.(appId, 'permissionChanged', { permissionId, state: recordRes.state });
+    }
+  }
+
+  function enforceClientPermissionSideEffects(appId, changedPermMap = {}) {
+    if (!changedPermMap || typeof changedPermMap !== 'object') return;
+    taskManager?.syncPermissionChange?.(appId, changedPermMap);
+    const closers = pendingPermClosers.get(appId);
+    if (closers) {
+      for (const entry of Array.from(closers)) {
+        if (entry?.permId && Object.hasOwn(changedPermMap, entry.permId)) {
+          try { entry.closeFn?.('external_update'); } catch {}
+          closers.delete(entry);
+        }
+      }
+      if (closers.size === 0) pendingPermClosers.delete(appId);
+    }
+    if (Object.hasOwn(changedPermMap, 'ui.fullscreen') && changedPermMap['ui.fullscreen'] !== 'allow') {
+      if (taskManager?.getActiveAppId?.() === appId && windowManager?.getState?.().fullscreen) {
+        windowManager.setFullscreen(false);
+      }
+    }
+    if (Object.hasOwn(changedPermMap, 'lifecycle.background') && changedPermMap['lifecycle.background'] !== 'allow') {
+      rpcHost?.revokeTemporaryPermission?.(appId, 'lifecycle.background');
+      taskManager?.syncPermissionChange?.(appId, changedPermMap);
+    }
+    if (Object.hasOwn(changedPermMap, 'dsh.quickButton') && changedPermMap['dsh.quickButton'] !== 'allow') {
+      rpcHost?.revokeTemporaryPermission?.(appId, 'dsh.quickButton');
+    }
+    if (Object.hasOwn(changedPermMap, 'ui.pip') && changedPermMap['ui.pip'] !== 'allow') {
+      rpcHost?.revokeTemporaryPermission?.(appId, 'ui.pip');
+      if (pipPlayer.getActiveAppId() === appId) {
+        pipPlayer.close({ reason: 'permission_revoked', revoked: true });
+        showToast(`已因撤回悬浮播放权限而停止“${getAppById(appId)?.manifest?.name || appId}”小窗`);
+      }
+    }
+    if (Object.hasOwn(changedPermMap, 'lifecycle.alarm') && changedPermMap['lifecycle.alarm'] !== 'allow') {
+      clearAppAlarms(appId);
+    }
+  }
+
+  function syncAppHeaderTitle(app, rawTitle) {
+    if (!appNavTitleEl) return;
+    const baseName = app?.manifest?.name || app?.id || '';
+    const fullTitle = String(rawTitle || baseName);
+    appNavTitleEl.dataset.fullTitle = fullTitle;
+    appNavTitleEl.dataset.baseName = baseName;
+    appNavTitleEl.title = fullTitle;
+    const winSt = windowManager?.getState?.() || {};
+    const widthNow = winSt.maximized
+      ? Math.max(frameEl?.clientWidth || 0, window.innerWidth || 0)
+      : (winSt.width ?? 280);
+    appNavTitleEl.textContent = widthNow <= 340 && baseName ? baseName : fullTitle;
+  }
+
+  // 延迟绑定 rpcHost 与 taskManager 间的相互引用
+  let rpcHost = null;
+  let taskManager = null;
+
+  let hostShellVisible = true;
+  function syncEffectiveShellVisibility() {
+    const visibleNow = Boolean(hostShellVisible) && (typeof document === 'undefined' || !document.hidden);
+    taskManager?.setShellVisibility?.(visibleNow);
+  }
+
   const windowManager = createWindowManager({
     frameEl,
     stageEl,
+    headerEl,
     api,
     isDshHost,
+    isEmbedded,
     onModeChange(mode, winState) {
-      syncModeButtons(mode);
+      syncModeButtons(mode, winState);
       notifyParentShellState(winState);
     },
-    onResize(winState) {
-      notifyParentShellState(winState);
+    onResize(winState, meta = {}) {
+      syncModeButtons(winState.mode, winState);
+      const activeId = taskManager?.getActiveAppId?.();
+      if (activeId) {
+        const activeApp = getAppById(activeId);
+        const full = appNavTitleEl?.dataset?.fullTitle || activeApp?.manifest?.name || activeId;
+        syncAppHeaderTitle(activeApp, full);
+      }
+      if (!meta.silentParent) {
+        notifyParentShellState(winState);
+      }
     },
     onWindowStateSaved(appId, winState) {
       const app = getAppById(appId);
@@ -216,11 +447,10 @@ async function bootstrap() {
         app.windowState = { ...(app.windowState || {}), ...winState };
       }
     },
+    onShellWindowSaved(snap) {
+      config.shellWindow = snap;
+    },
   });
-
-  // 延迟绑定 rpcHost 与 taskManager 间的相互引用
-  let rpcHost = null;
-  let taskManager = null;
 
   function notifyParentShellState(winState) {
     if (!isEmbedded || !window.parent || window.parent === window) return;
@@ -232,6 +462,8 @@ async function bootstrap() {
           mode: st.mode,
           width: st.width,
           height: st.height,
+          maximized: Boolean(st.maximized),
+          fullscreen: Boolean(st.fullscreen),
           runningCount: taskManager?.getRunningTasks?.().length || 0,
         },
         '*'
@@ -243,8 +475,23 @@ async function bootstrap() {
 
   const pipPlayer = createPipPlayer({
     containerEl: frameEl,
-    onJumpToApp(appId) {
-      openApp(appId);
+    onJumpToApp(appId, snap) {
+      if (appId) {
+        rpcHost?.revokeTemporaryPermission?.(appId, 'ui.pip');
+        rpcHost?.pushEvent(appId, 'pipStateChanged', { active: false, jumpedBack: true, ...snap });
+        openApp(appId);
+      }
+    },
+    onStateSync(appId, snap) {
+      if (appId) {
+        rpcHost?.pushEvent(appId, 'pipStateChanged', snap);
+      }
+    },
+    onClose(prevAppId, snap) {
+      if (prevAppId) {
+        rpcHost?.revokeTemporaryPermission?.(prevAppId, 'ui.pip');
+        rpcHost?.pushEvent(prevAppId, 'pipStateChanged', { active: false, closed: true, ...snap });
+      }
     },
   });
 
@@ -274,20 +521,46 @@ async function bootstrap() {
     },
   });
 
-  function showConfirmModal({ title, message, confirmText = '确认' }) {
+  function showConfirmModal({ title, message, detail = '', confirmText = '确认' }) {
     return new Promise((resolve) => {
       const backdrop = document.createElement('div');
       backdrop.className = 'shell-modal-backdrop';
-      backdrop.innerHTML = `
-        <div class="shell-modal">
-          <h3 class="shell-modal-title">${title}</h3>
-          <div style="font-size:13px;color:var(--text-secondary);word-break:break-all;">${message}</div>
-          <div class="shell-modal-actions">
-            <button type="button" class="btn-secondary" data-act="cancel">取消</button>
-            <button type="button" class="btn-primary" data-act="ok">${confirmText}</button>
-          </div>
-        </div>
-      `;
+      const modal = document.createElement('div');
+      modal.className = 'shell-modal';
+
+      const titleEl = document.createElement('h3');
+      titleEl.className = 'shell-modal-title';
+      titleEl.textContent = String(title || '确认');
+
+      const msgEl = document.createElement('div');
+      msgEl.style.cssText = 'font-size:13px;color:var(--text-secondary);word-break:break-all;';
+      msgEl.textContent = String(message || '');
+
+      modal.append(titleEl, msgEl);
+
+      if (detail) {
+        const detailEl = document.createElement('div');
+        detailEl.style.cssText = 'font-size:12px;font-weight:600;color:var(--text-primary);word-break:break-all;padding:6px 8px;border-radius:8px;background:var(--bg-surface-muted);';
+        detailEl.textContent = String(detail);
+        modal.appendChild(detailEl);
+      }
+
+      const actionsEl = document.createElement('div');
+      actionsEl.className = 'shell-modal-actions';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'btn-secondary';
+      cancelBtn.dataset.act = 'cancel';
+      cancelBtn.textContent = '取消';
+      const okBtn = document.createElement('button');
+      okBtn.type = 'button';
+      okBtn.className = 'btn-primary';
+      okBtn.dataset.act = 'ok';
+      okBtn.textContent = String(confirmText || '确认');
+      actionsEl.append(cancelBtn, okBtn);
+      modal.appendChild(actionsEl);
+      backdrop.appendChild(modal);
+
       document.body.appendChild(backdrop);
       let settled = false;
       const finish = (val) => {
@@ -310,8 +583,8 @@ async function bootstrap() {
         setTimeout(cleanup, 260);
         resolve(val);
       };
-      backdrop.querySelector('[data-act="cancel"]').addEventListener('click', () => finish(false));
-      backdrop.querySelector('[data-act="ok"]').addEventListener('click', () => finish(true));
+      cancelBtn.addEventListener('click', () => finish(false));
+      okBtn.addEventListener('click', () => finish(true));
     });
   }
 
@@ -374,19 +647,26 @@ async function bootstrap() {
       windowManager.setFullscreen(Boolean(enabled));
       return { fullscreen: Boolean(enabled) };
     },
-    openPipVideo(appId, { src, title, currentTime } = {}) {
+    openPipVideo(appId, params = {}) {
       const vol = volumeMixer.getAppVolumeState(appId);
       return pipPlayer.open({
         appId,
-        src,
-        title,
-        currentTime,
+        src: params.src,
+        title: params.title,
+        currentTime: params.currentTime,
+        playbackRate: params.playbackRate,
+        muted: params.muted,
         effectiveVolume: vol.effectiveVolume,
-        muted: vol.masterMuted || vol.appMuted,
+        mixerMuted: vol.masterMuted || vol.appMuted,
       });
     },
-    closePipVideo() {
-      pipPlayer.close();
+    updatePipVideo(appId, params = {}) {
+      return pipPlayer.update?.(params, appId) || { updated: false };
+    },
+    closePipVideo(appId) {
+      if (pipPlayer.getActiveAppId() === appId) {
+        pipPlayer.close();
+      }
       return { closed: true };
     },
     getAppearance() {
@@ -399,27 +679,72 @@ async function bootstrap() {
         viewport: { width: win.width, height: win.height, mode: win.mode },
       };
     },
-    setBackgroundKeepAlive(appId, { enabled } = {}) {
-      taskManager.setBackgroundKeepAlive(appId, Boolean(enabled));
-      return { enabled: Boolean(enabled) };
+    setBackgroundKeepAlive(appId, { enabled, instanceToken = null } = {}) {
+      return taskManager.setBackgroundKeepAlive(appId, Boolean(enabled), { instanceToken });
     },
-    scheduleAlarm(appId, { id, delayMs = 1000, payload } = {}) {
+    scheduleAlarm(appId, { id, delayMs = 1000, payload, allowOnce = false, instanceToken = null } = {}) {
       const alarmKey = `${appId}:${id || Date.now()}`;
       if (activeAlarms.has(alarmKey)) {
-        clearTimeout(activeAlarms.get(alarmKey));
+        const prev = activeAlarms.get(alarmKey);
+        if (prev) prev.revoked = true;
+        clearTimeout(prev?.timer);
       }
       const ms = Math.max(50, Number(delayMs) || 1000);
-      const timer = setTimeout(() => {
+      const entry = {
+        appId,
+        allowOnce: Boolean(allowOnce),
+        instanceToken: instanceToken || taskManager.getTask(appId)?.instanceToken || null,
+        revoked: false,
+        timer: null,
+      };
+      entry.timer = setTimeout(() => {
         activeAlarms.delete(alarmKey);
+        if (entry.revoked) return;
+        const latestApp = getAppById(appId);
+        if (!latestApp) return;
+        const perms = latestApp.manifest?.permissions;
+        const declaredAlarm = Boolean(
+          perms &&
+            ((Array.isArray(perms.required) && perms.required.some((p) => p?.id === 'lifecycle.alarm')) ||
+              (Array.isArray(perms.optional) && perms.optional.some((p) => p?.id === 'lifecycle.alarm')))
+        );
+        if (!declaredAlarm) return;
+        const permState = latestApp?.permissions?.permissions?.['lifecycle.alarm'];
+        if (entry.allowOnce) {
+          const currentTask = taskManager.getTask(appId);
+          if (!currentTask || (entry.instanceToken && currentTask.instanceToken !== entry.instanceToken)) {
+            return;
+          }
+        } else if (permState !== 'allow') {
+          return;
+        }
         if (!taskManager.getTask(appId)) {
           taskManager.openApp(appId, { background: true });
         }
-        rpcHost.pushEvent(appId, 'alarmFired', { id, payload, firedAt: Date.now() });
-        const app = getAppById(appId);
-        showToast(`⏰ ${app?.manifest?.name || appId} 定时提醒触发`);
+        rpcHost.pushEvent(
+          appId,
+          'alarmFired',
+          { id, payload, firedAt: Date.now() },
+          { bypassPermCheck: entry.allowOnce }
+        );
+        showToast(`⏰ ${latestApp?.manifest?.name || appId} 定时提醒触发`);
       }, ms);
-      activeAlarms.set(alarmKey, timer);
+      activeAlarms.set(alarmKey, entry);
       return { scheduled: true, id: alarmKey, delayMs: ms };
+    },
+    onClearAppAlarms(appId, instanceToken = null) {
+      clearHostAlarmsForApp(appId, instanceToken);
+    },
+    onPermissionDecision(appId, permissionId, recordRes) {
+      applyLocalPermissionDecision(appId, permissionId, recordRes);
+    },
+    onTempQuickButtonExpired(appId, { instanceToken = null } = {}) {
+      return api.cleanupTempQuickButtons(appId, { instanceToken }).catch(() => {});
+    },
+    onAppSessionClosed(appId) {
+      if (!taskManager.getTask(appId)) {
+        return api.clearAppOneTimeGrants(appId).catch(() => {});
+      }
     },
     playSound(appId, { target } = {}) {
       const vol = volumeMixer.getAppVolumeState(appId);
@@ -454,7 +779,8 @@ async function bootstrap() {
       const app = getAppById(appId);
       const confirmed = await showConfirmModal({
         title: '确认打开外部网页',
-        message: `应用“${app?.manifest?.name || appId}”请求在浏览器中打开：<br/><strong>${url}</strong>`,
+        message: `应用“${app?.manifest?.name || appId}”请求在浏览器中打开：`,
+        detail: url,
         confirmText: '确认打开',
       });
       if (!confirmed) {
@@ -465,10 +791,10 @@ async function bootstrap() {
       window.open(url, '_blank', 'noopener,noreferrer');
       return { opened: true, url };
     },
-    async pickSingle(appId, { accept } = {}) {
+    async pickSingle(appId, { accept } = {}, meta = {}) {
       const picked = await pickSingleFileFromBrowser(accept);
       if (!picked) return null;
-      const res = await api.pickBridgeFile(appId, picked);
+      const res = await api.pickBridgeFile(appId, picked, { grantToken: meta?.grantToken });
       return {
         handle: res.handle,
         name: res.name,
@@ -477,8 +803,12 @@ async function bootstrap() {
         contentBase64: picked.contentBase64,
       };
     },
-    async saveSingle(appId, { suggestedName, content, encoding = 'utf8' } = {}) {
-      const res = await api.createBridgeSaveToken(appId, { suggestedName, content, encoding });
+    async saveSingle(appId, { suggestedName, content, encoding = 'utf8', grantToken } = {}) {
+      const res = await api.createBridgeSaveToken(
+        appId,
+        { suggestedName, content, encoding },
+        { grantToken }
+      );
       const url = api.getBridgeSaveDownloadUrl(appId, res.token);
       const a = document.createElement('a');
       a.href = url;
@@ -510,13 +840,22 @@ async function bootstrap() {
     getVolumeState(appId) {
       return volumeMixer.getAppVolumeState(appId);
     },
+    onAppReady(appId) {
+      const vol = volumeMixer.getAppVolumeState(appId);
+      rpcHost?.pushEvent?.(appId, 'volumeChanged', vol);
+    },
     onHeartbeatPong(appId, payload) {
       taskManager.onHeartbeatPong(appId, payload);
     },
     heartbeatPong(appId, payload) {
       taskManager.onHeartbeatPong(appId, payload);
     },
+    onAudioPlaybackChanged(appId, playing) {
+      taskManager?.setAppAudioState(appId, Boolean(playing));
+    },
   };
+
+  const pendingPermClosers = new Map();
 
   rpcHost = createRpcHost({
     api,
@@ -525,9 +864,15 @@ async function bootstrap() {
     promptRuntimePermission({ app, permissionMeta }) {
       return new Promise((resolve) => {
         let done = false;
+        const targetAppId = app?.id || '';
+        const permId = permissionMeta?.id || '';
+        let closerEntry = null;
         const finish = (decision) => {
           if (done) return;
           done = true;
+          if (targetAppId && closerEntry) {
+            pendingPermClosers.get(targetAppId)?.delete(closerEntry);
+          }
           resolve(decision || 'deny');
         };
         const maybePromise = openRuntimePromptModal({
@@ -535,6 +880,13 @@ async function bootstrap() {
           permissionMeta,
           onDecision: finish,
         });
+        if (targetAppId && typeof maybePromise?.close === 'function') {
+          closerEntry = { permId, closeFn: maybePromise.close };
+          if (!pendingPermClosers.has(targetAppId)) {
+            pendingPermClosers.set(targetAppId, new Set());
+          }
+          pendingPermClosers.get(targetAppId).add(closerEntry);
+        }
         if (maybePromise && typeof maybePromise.then === 'function') {
           maybePromise.then((res) => {
             if (res) finish(res);
@@ -554,6 +906,7 @@ async function bootstrap() {
     rpcHost,
     getAppById,
     getConfig: () => config,
+    getVolumeState: (appId) => volumeMixer.getAppVolumeState(appId),
     onActiveAppChanged(app, task) {
       if (!app) {
         windowManager.setActiveAppWindow(null, config);
@@ -561,7 +914,7 @@ async function bootstrap() {
         unresponsiveBannerEl.classList.add('hidden');
         return;
       }
-      appNavTitleEl.textContent = task?.title || app.manifest?.name || app.id;
+      syncAppHeaderTitle(app, task?.title || app.manifest?.name || app.id);
       unresponsiveBannerEl.classList.toggle('hidden', !task?.unresponsive);
       windowManager.setActiveAppWindow(app, config);
       switchView('app');
@@ -575,6 +928,76 @@ async function bootstrap() {
       if (taskManager.getActiveAppId() === appId) {
         unresponsiveBannerEl.classList.toggle('hidden', !isDead);
       }
+    },
+    onAppClosed(appId) {
+      if (pipPlayer.getActiveAppId() === appId) {
+        pipPlayer.close();
+      }
+      const closers = pendingPermClosers.get(appId);
+      if (closers) {
+        for (const entry of Array.from(closers)) {
+          try { entry?.closeFn?.('cancel'); } catch {}
+        }
+        pendingPermClosers.delete(appId);
+      }
+    },
+    confirmUnsavedClose({ appId, app, flushRes }) {
+      const appName = app?.manifest?.name || appId;
+      return new Promise((resolve) => {
+        const backdrop = document.createElement('div');
+        backdrop.className = 'shell-modal-backdrop';
+        const modal = document.createElement('div');
+        modal.className = 'shell-modal shell-modal--unsaved';
+
+        const titleEl = document.createElement('h3');
+        titleEl.className = 'shell-modal-title';
+        titleEl.textContent = `“${appName}”有未保存的编辑`;
+        modal.appendChild(titleEl);
+
+        const descEl = document.createElement('div');
+        descEl.className = 'settings-row-desc';
+        descEl.textContent = `${flushRes?.error || '写入本地存储失败或超时'}。请先重试或返回应用导出内容，避免直接关闭丢失编辑。`;
+        modal.appendChild(descEl);
+
+        const actionsEl = document.createElement('div');
+        actionsEl.className = 'shell-modal-actions shell-modal-actions--unsaved';
+
+        const backBtn = document.createElement('button');
+        backBtn.type = 'button';
+        backBtn.className = 'btn-secondary';
+        backBtn.textContent = '返回处理';
+
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'btn-primary';
+        retryBtn.textContent = '重试保存';
+
+        const discardBtn = document.createElement('button');
+        discardBtn.type = 'button';
+        discardBtn.className = 'btn-danger';
+        discardBtn.textContent = '放弃并关闭';
+
+        actionsEl.append(retryBtn, backBtn, discardBtn);
+        modal.appendChild(actionsEl);
+        backdrop.appendChild(modal);
+        document.body.appendChild(backdrop);
+
+        let settled = false;
+        const finish = (choice) => {
+          if (settled) return;
+          settled = true;
+          backdrop.classList.add('is-closing');
+          setTimeout(() => backdrop.remove(), 220);
+          resolve(choice);
+        };
+        backBtn.addEventListener('click', () => finish('back'));
+        retryBtn.addEventListener('click', () => finish('retry'));
+        discardBtn.addEventListener('click', () => finish('discard'));
+      });
+    },
+    onFlushWarning(appId, flushRes) {
+      const app = getAppById(appId);
+      showToast(`“${app?.manifest?.name || appId}”${flushRes?.error || '保存未完成'}，已保留在运行列表`, true);
     },
   });
 
@@ -593,17 +1016,20 @@ async function bootstrap() {
   }
 
   async function refreshAllData() {
+    const seq = ++refreshSeq;
     const [catRes, cfgRes, appsRes] = await Promise.all([
       api.getPermissionsCatalog(),
       api.getConfig(),
       api.listApps(),
     ]);
+    if (seq !== refreshSeq) return;
     catalog = catRes.catalog || catalog;
     config = { ...config, ...(cfgRes.config || {}) };
     if (cfgRes.desktopLayout) {
       desktopLayout = cfgRes.desktopLayout;
     } else {
       const layoutRes = await api.getDesktopLayout().catch(() => ({}));
+      if (seq !== refreshSeq) return;
       if (layoutRes.layout) desktopLayout = layoutRes.layout;
     }
     apps = appsRes.apps || [];
@@ -620,6 +1046,7 @@ async function bootstrap() {
     });
     if (!confirmed) return;
     try {
+      clearAppAlarms(app.id);
       await taskManager.forceKillApp(app.id);
       await api.uninstallApp(app.id);
       await refreshAllData();
@@ -686,9 +1113,10 @@ async function bootstrap() {
         });
       }
     },
-    async onAppPermissionsChanged(appId) {
+    async onAppPermissionsChanged(appId, updatedPerms, changedPerms = {}) {
+      syncLocalAppPermissions(appId, updatedPerms);
+      enforceClientPermissionSideEffects(appId, changedPerms);
       await refreshAllData();
-      taskManager.syncIframeAllow(appId);
     },
     async onUninstallApp(appId) {
       const app = getAppById(appId);
@@ -696,6 +1124,25 @@ async function bootstrap() {
     },
     onOpenApp(appId) {
       openApp(appId);
+    },
+    async onBeforeBackup(kind) {
+      if (kind === 'import') {
+        const clearRes = await taskManager.clearAllTasks({ reason: 'backup-import' });
+        if (!clearRes.allClosed) {
+          throw new Error('仍有应用存在未保存数据，已取消导入以保护编辑内容');
+        }
+        pipPlayer.close();
+        clearAllAlarms();
+        return;
+      }
+      const flushRes = await taskManager.flushAllTasks('export');
+      if (flushRes && flushRes.ok === false) {
+        const failed = (flushRes.results || []).find((r) => r.ok === false);
+        throw new Error(failed?.error || '部分应用尚未完成保存，请先保存后再导出');
+      }
+    },
+    confirmAction(opts) {
+      return showConfirmModal(opts);
     },
   });
 
@@ -733,14 +1180,26 @@ async function bootstrap() {
     }
   });
 
-  btnSettingsEl.addEventListener('click', () => switchView('settings'));
   btnCollapseShellEl?.addEventListener('click', () => {
+    hostShellVisible = false;
+    syncEffectiveShellVisibility();
     if (window.parent && window.parent !== window) {
       window.parent.postMessage({ type: 'dsh-phone:collapse' }, '*');
     }
   });
+  btnWindowMaxEl?.addEventListener('click', () => {
+    windowManager.toggleMaximize();
+  });
+  btnPresetCycleEl?.addEventListener('click', () => {
+    const cur = windowManager.getState().mode;
+    const next = cur === 'mini' ? 'large' : cur === 'large' ? 'tablet' : 'mini';
+    windowManager.setMode(next);
+  });
   dockSettingsEl.addEventListener('click', () => switchView('settings'));
-  document.getElementById('btn-settings-close').addEventListener('click', () => switchView('desktop'));
+  document.getElementById('btn-settings-close').addEventListener('click', () => {
+    taskManager.minimizeToHome();
+    switchView('desktop');
+  });
 
   dockHomeEl.addEventListener('click', () => {
     taskManager.setDrawerOpen(false);
@@ -780,6 +1239,15 @@ async function bootstrap() {
 
   window.addEventListener('message', (event) => {
     const data = event?.data;
+    if (data && typeof data === 'object' && data.type === 'dsh-phone:host-bounds') {
+      windowManager.syncFromHostBounds(data);
+      return;
+    }
+    if (data && typeof data === 'object' && data.type === 'dsh-phone:shell-visibility') {
+      hostShellVisible = Boolean(data.visible);
+      syncEffectiveShellVisibility();
+      return;
+    }
     if (data && typeof data === 'object' && data.type === 'dsh-phone:drop-file' && data.buffer) {
       const droppedFile = {
         name: String(data.name || ''),
@@ -848,26 +1316,25 @@ async function bootstrap() {
 
   window.addEventListener('blur', resetDragState);
   document.addEventListener('dragend', resetDragState);
+  document.addEventListener('visibilitychange', syncEffectiveShellVisibility);
+  window.addEventListener('beforeunload', () => {
+    void taskManager.flushAllTasks('unload');
+  });
 
   // 订阅 SSE 事件总线
   api.subscribeEvents(async (eventName, payload) => {
     if (eventName === 'permission.changed' && payload?.appId) {
-      await refreshAllData();
-      taskManager.syncIframeAllow(payload.appId);
-      if (payload.permissionId && payload.result?.state) {
-        rpcHost.pushEvent(payload.appId, 'permissionChanged', {
-          permissionId: payload.permissionId,
-          state: payload.result.state,
-        });
-      } else if (payload.patch) {
-        const permMap = payload.permissions?.permissions || {};
-        for (const permId of Object.keys(permMap)) {
-          rpcHost.pushEvent(payload.appId, 'permissionChanged', {
-            permissionId: permId,
-            state: permMap[permId],
-          });
+      if (payload.permissions) {
+        syncLocalAppPermissions(payload.appId, payload.permissions);
+      }
+      const changedMap = normalizeChangedPermMap(payload);
+      enforceClientPermissionSideEffects(payload.appId, changedMap);
+      for (const [permissionId, state] of Object.entries(changedMap)) {
+        if (!consumeRecentLocalPermPush(payload.appId, permissionId, state)) {
+          rpcHost.pushEvent(payload.appId, 'permissionChanged', { permissionId, state });
         }
       }
+      await refreshAllData();
       if (currentView === 'settings') renderSettings();
     } else if (eventName === 'volume.changed' && payload) {
       volumeMixer.syncFromServer({ eventPayload: payload });
@@ -888,15 +1355,27 @@ async function bootstrap() {
       }
     } else if (eventName === 'app.installed') {
       await refreshAllData();
+      if (payload?.isUpgrade && payload?.appId && taskManager.getTask(payload.appId)) {
+        await taskManager.reloadApp(payload.appId);
+      }
       if (currentView === 'desktop') desktop.render();
       if (currentView === 'settings') renderSettings();
     } else if (eventName === 'app.uninstalled' && payload?.appId) {
-      taskManager.closeApp(payload.appId);
+      clearAppAlarms(payload.appId);
+      await taskManager.closeApp(payload.appId);
       await refreshAllData();
       if (currentView === 'desktop') desktop.render();
       if (currentView === 'settings') renderSettings();
+    } else if (eventName === 'backup.imported') {
+      await taskManager.clearAllTasks({ skipFlush: true });
+      pipPlayer.close();
+      clearAllAlarms();
+      await refreshAllData();
+      if (currentView === 'app') switchView('desktop');
+      desktop.render();
+      if (currentView === 'settings') renderSettings();
     } else if (eventName === 'app.killed' && payload?.appId) {
-      taskManager.closeApp(payload.appId);
+      await taskManager.closeApp(payload.appId);
       showToast(`已强行结束应用 ${payload.appId}`, true);
     } else if (eventName === 'dsh.state' && payload) {
       const busy = Boolean(payload.busy);
@@ -904,18 +1383,43 @@ async function bootstrap() {
       dshTextEl.textContent = busy ? '助手忙碌' : '助手空闲';
       rpcHost.broadcastEvent('dshAssistantStateChanged', { busy });
     } else if (eventName === 'dsh.quickClick' && payload?.appId) {
-      rpcHost.pushEvent(payload.appId, 'dshQuickActionClicked', {
+      const targetApp = getAppById(payload.appId);
+      if (!targetApp || !rpcHost.isPermissionEffective?.(payload.appId, 'dsh.quickButton')) {
+        return;
+      }
+      const existingTask = taskManager.getTask(payload.appId);
+      if (payload.temporary && payload.instanceToken) {
+        if (!existingTask || existingTask.instanceToken !== payload.instanceToken) {
+          return;
+        }
+      }
+      const quickAction = {
         actionId: payload.actionId,
         payload: payload.payload,
-      });
+      };
+      if (existingTask?.closing) {
+        taskManager.setDrawerOpen(false);
+        openApp(payload.appId, { background: false, quickAction });
+        return;
+      }
+      if (!existingTask || taskManager.getActiveAppId() !== payload.appId || currentView !== 'app') {
+        taskManager.setDrawerOpen(false);
+        openApp(payload.appId, { background: false });
+      }
+      rpcHost.enqueueQuickAction?.(payload.appId, quickAction);
     } else if (eventName === 'resource.alert' && payload) {
-      showToast(`⚠️ 资源告警 (${payload.appId || '系统'}): ${payload.message || payload.reason || '占用过高'}`, true);
+      showToast(`资源告警 (${payload.appId || '系统'}): ${payload.message || payload.reason || '占用过高'}`, true);
     }
   });
 
   // 初始化数据与自启
+  await api.cleanupTempQuickButtons().catch(() => {});
   await refreshAllData();
-  windowManager.setMode(config.defaultWindowMode || 'mini', { persist: false });
+  if (config.shellWindow && typeof config.shellWindow === 'object') {
+    windowManager.restoreShellWindow(config.shellWindow);
+  } else {
+    windowManager.setMode(config.defaultWindowMode || 'mini', { persist: false });
+  }
   desktop.render();
   taskManager.runAutostart(apps);
 }

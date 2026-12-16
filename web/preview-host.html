@@ -3,64 +3,188 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
   <title>DSH 小手机 · 独立本地预览工作台</title>
   <link rel="stylesheet" href="./web/styles/tokens.css" />
   <link rel="stylesheet" href="./web/styles/shell.css" />
 </head>
 <body>
   <div class="preview-workspace">
-    <!-- 左/中：完整小手机工作区 -->
+    <!-- 左/中：可自由拖动缩放的小手机浮动工作区 -->
     <div class="preview-left-area">
       <div class="preview-header-strip">
-        <div>
-          <strong>DSH 小手机独立预览工作台</strong>
-          <span style="margin-left:8px;font-size:12px;color:var(--text-muted);">左侧为完整小手机外壳，右侧可展开 DSH 模拟宿主台</span>
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+          <strong>DSH 小手机预览台</strong>
+          <span style="font-size:11px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">可拖动顶栏、八向缩放或双击最大化，右侧模拟宿主可同时操作</span>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <a href="./index.html" target="_blank" class="btn-secondary btn-sm" style="text-decoration:none;">单独打开小手机</a>
+        <div style="display:flex;gap:8px;align-items:center;flex-shrink:0;">
+          <a href="./index.html" target="_blank" class="btn-secondary btn-sm" style="text-decoration:none;">独立全屏打开</a>
         </div>
       </div>
 
-      <div id="preview-collapsed-hint" class="preview-collapsed-hint hidden">
-        <div>小手机已收起（后台保活应用仍在运行）</div>
-        <div style="font-size:12px;">点击右下角圆形按钮重新展开</div>
-      </div>
+      <div id="preview-desktop-stage" class="preview-desktop-stage">
+        <div id="preview-collapsed-hint" class="preview-collapsed-hint hidden">
+          <div>小手机已最小化（符合权限的后台应用继续运行）</div>
+          <div style="font-size:12px;">点击右下角悬浮球恢复窗口</div>
+        </div>
 
-      <div id="preview-phone-wrap" class="preview-phone-wrap">
-        <iframe
-          id="preview-phone-iframe"
-          class="preview-phone-iframe"
-          src="./index.html?embedded=1"
-          title="DSH 小手机"
-          allow="microphone; camera; display-capture; geolocation"
-        ></iframe>
+        <div id="preview-phone-wrap" class="preview-phone-wrap">
+          <div class="resize-handle" data-dir="n" aria-hidden="true"></div>
+          <div class="resize-handle" data-dir="s" aria-hidden="true"></div>
+          <div class="resize-handle" data-dir="w" aria-hidden="true"></div>
+          <div class="resize-handle" data-dir="e" aria-hidden="true"></div>
+          <div class="resize-handle" data-dir="nw" aria-hidden="true"></div>
+          <div class="resize-handle" data-dir="ne" aria-hidden="true"></div>
+          <div class="resize-handle" data-dir="sw" aria-hidden="true"></div>
+          <div class="resize-handle" data-dir="se" aria-hidden="true"></div>
+          <iframe
+            id="preview-phone-iframe"
+            class="preview-phone-iframe"
+            src="./index.html?embedded=1"
+            title="DSH 小手机"
+            allow="microphone; camera; display-capture; geolocation"
+          ></iframe>
+        </div>
       </div>
     </div>
 
-    <!-- 右侧：可折叠 DSH 模拟宿主台 -->
+    <!-- 右侧：可折叠 DSH 模拟宿主台（浮窗打开时始终可同步交互） -->
     <aside id="preview-dsh-sidebar" class="preview-dsh-sidebar" aria-label="DSH 模拟宿主台"></aside>
   </div>
 
-  <!-- 右下角小手机收起/展开圆按钮 -->
-  <button type="button" id="preview-fab" class="preview-fab" title="收起/展开小手机">收起</button>
+  <!-- 右下角小手机最小化/恢复圆形悬浮球 -->
+  <button type="button" id="preview-fab" class="preview-fab" title="最小化 / 恢复小手机" aria-label="最小化 / 恢复小手机"></button>
 
   <script type="module">
     import { createApiClient } from './web/js/api-client.js';
     import { createDshQuickbar } from './web/js/dsh-quickbar.js';
+    import { applyIcon } from './web/js/icons.js';
 
     const api = createApiClient('');
     const sidebarEl = document.getElementById('preview-dsh-sidebar');
+    const stageEl = document.getElementById('preview-desktop-stage');
     const phoneWrapEl = document.getElementById('preview-phone-wrap');
+    const phoneIframeEl = document.getElementById('preview-phone-iframe');
     const hintEl = document.getElementById('preview-collapsed-hint');
     const fabBtn = document.getElementById('preview-fab');
 
     let phoneCollapsed = false;
+    const winState = {
+      x: 24,
+      y: 18,
+      width: 280,
+      height: 420,
+      mode: 'mini',
+      maximized: false,
+      restoreRect: null,
+      hasUserPosition: false,
+    };
+
+    function clamp(val, min, max) {
+      return max < min ? min : Math.min(max, Math.max(min, val));
+    }
+
+    function inferModeFromWidth(width) {
+      if (width >= 680) return 'tablet';
+      if (width >= 350) return 'large';
+      return 'mini';
+    }
+
+    function getStageBounds() {
+      const w = Math.max(260, stageEl.clientWidth || window.innerWidth - 360);
+      const h = Math.max(360, stageEl.clientHeight || window.innerHeight - 48);
+      return { maxW: w, maxH: h };
+    }
+
+    function postBoundsToIframe(opts = {}) {
+      const win = phoneIframeEl?.contentWindow;
+      if (!win) return;
+      const { maxW, maxH } = getStageBounds();
+      try {
+        win.postMessage({
+          type: 'dsh-phone:host-bounds',
+          maxW,
+          maxH,
+          width: winState.width,
+          height: winState.height,
+          x: winState.x,
+          y: winState.y,
+          mode: winState.mode || inferModeFromWidth(winState.width),
+          maximized: Boolean(winState.maximized),
+          hasUserPosition: Boolean(winState.hasUserPosition),
+          restoreRect: winState.restoreRect,
+          commit: Boolean(opts?.commit),
+        }, '*');
+      } catch {
+        // ignore
+      }
+    }
+
+    function applyWrapRect() {
+      const { maxW, maxH } = getStageBounds();
+      winState.width = Math.round(clamp(winState.width, 260, maxW));
+      winState.height = Math.round(clamp(winState.height, 360, maxH));
+      winState.mode = inferModeFromWidth(winState.width);
+      if (!winState.hasUserPosition && !winState.maximized) {
+        winState.x = Math.round(Math.max(12, (maxW - winState.width) / 2));
+        winState.y = Math.round(Math.max(12, (maxH - winState.height) / 2));
+      } else if (!winState.maximized) {
+        winState.x = Math.round(clamp(winState.x, 0, Math.max(0, maxW - winState.width)));
+        winState.y = Math.round(clamp(winState.y, 0, Math.max(0, maxH - winState.height)));
+      }
+      phoneWrapEl.classList.toggle('is-maximized', winState.maximized);
+      if (!winState.maximized) {
+        phoneWrapEl.style.left = `${winState.x}px`;
+        phoneWrapEl.style.top = `${winState.y}px`;
+        phoneWrapEl.style.width = `${winState.width}px`;
+        phoneWrapEl.style.height = `${winState.height}px`;
+      }
+    }
+
+    function toggleMaximize(forceNext = null, customRestoreRect = null) {
+      const next = forceNext === null ? !winState.maximized : Boolean(forceNext);
+      if (next === winState.maximized) return;
+      if (next) {
+        winState.restoreRect = customRestoreRect
+          ? { ...customRestoreRect }
+          : {
+              mode: winState.mode || inferModeFromWidth(winState.width),
+              x: winState.x,
+              y: winState.y,
+              width: winState.width,
+              height: winState.height,
+              hasUserPosition: winState.hasUserPosition,
+            };
+        winState.maximized = true;
+      } else {
+        winState.maximized = false;
+        if (winState.restoreRect) {
+          winState.x = winState.restoreRect.x;
+          winState.y = winState.restoreRect.y;
+          winState.width = winState.restoreRect.width;
+          winState.height = winState.restoreRect.height;
+          winState.hasUserPosition = Boolean(winState.restoreRect.hasUserPosition ?? winState.restoreRect.customPos);
+          winState.mode = winState.restoreRect.mode || inferModeFromWidth(winState.width);
+        }
+      }
+      applyWrapRect();
+      postBoundsToIframe({ commit: true });
+    }
 
     function syncCollapseUi() {
       phoneWrapEl.classList.toggle('is-collapsed', phoneCollapsed);
       hintEl.classList.toggle('hidden', !phoneCollapsed);
-      fabBtn.textContent = phoneCollapsed ? '手机' : '收起';
-      fabBtn.title = phoneCollapsed ? '展开小手机' : '收起小手机';
+      applyIcon(fabBtn, phoneCollapsed ? 'phone' : 'minimize', { size: 20 });
+      fabBtn.title = phoneCollapsed ? '恢复小手机窗口' : '最小化小手机';
+      fabBtn.setAttribute('aria-label', fabBtn.title);
+      try {
+        phoneIframeEl?.contentWindow?.postMessage(
+          { type: 'dsh-phone:shell-visibility', visible: !phoneCollapsed },
+          '*'
+        );
+      } catch {
+        // ignore
+      }
     }
 
     fabBtn.addEventListener('click', () => {
@@ -68,17 +192,196 @@
       syncCollapseUi();
     });
 
+    // 预览台八向单侧锚定拖拽缩放
+    let activeResize = null;
+    for (const handle of phoneWrapEl.querySelectorAll('.resize-handle[data-dir]')) {
+      handle.addEventListener('pointerdown', (e) => {
+        if (winState.maximized) return;
+        const dir = handle.dataset.dir;
+        if (!dir) return;
+        e.preventDefault();
+        handle.setPointerCapture?.(e.pointerId);
+        activeResize = {
+          dir,
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          originX: winState.x,
+          originY: winState.y,
+          originW: winState.width,
+          originH: winState.height,
+        };
+        phoneWrapEl.classList.add('is-resizing');
+        const onMove = (ev) => {
+          if (!activeResize) return;
+          const dx = ev.clientX - activeResize.startX;
+          const dy = ev.clientY - activeResize.startY;
+          const { maxW, maxH } = getStageBounds();
+          let nx = activeResize.originX;
+          let ny = activeResize.originY;
+          let nw = activeResize.originW;
+          let nh = activeResize.originH;
+          if (dir.includes('e')) nw = clamp(activeResize.originW + dx, 260, maxW - activeResize.originX);
+          if (dir.includes('w')) {
+            const anchorR = activeResize.originX + activeResize.originW;
+            nw = clamp(activeResize.originW - dx, 260, anchorR);
+            nx = anchorR - nw;
+          }
+          if (dir.includes('s')) nh = clamp(activeResize.originH + dy, 360, maxH - activeResize.originY);
+          if (dir.includes('n')) {
+            const anchorB = activeResize.originY + activeResize.originH;
+            nh = clamp(activeResize.originH - dy, 360, anchorB);
+            ny = anchorB - nh;
+          }
+          winState.x = Math.round(nx);
+          winState.y = Math.round(ny);
+          winState.width = Math.round(nw);
+          winState.height = Math.round(nh);
+          winState.hasUserPosition = true;
+          applyWrapRect();
+        };
+        const onUp = () => {
+          if (activeResize?.pointerId !== undefined) {
+            try { handle.releasePointerCapture?.(activeResize.pointerId); } catch {}
+          }
+          activeResize = null;
+          phoneWrapEl.classList.remove('is-resizing');
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          postBoundsToIframe({ commit: true });
+        };
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+      });
+    }
+
+    let dragOrigin = null;
     window.addEventListener('message', (event) => {
-      if (event?.data?.type === 'dsh-phone:collapse') {
+      const data = event?.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'dsh-phone:collapse') {
         phoneCollapsed = true;
         syncCollapseUi();
+        return;
+      }
+      if (data.type === 'dsh-phone:shell-theme' && (data.theme === 'light' || data.theme === 'dark')) {
+        document.documentElement.dataset.theme = data.theme;
+        return;
+      }
+      if (data.type === 'dsh-phone:toggle-maximize') {
+        toggleMaximize(typeof data.maximized === 'boolean' ? data.maximized : null);
+        return;
+      }
+      if (data.type === 'dsh-phone:restore-shell-window') {
+        if (activeResize || dragOrigin) return;
+        const { maxW, maxH } = getStageBounds();
+        if (typeof data.width === 'number' && data.width > 0) {
+          winState.width = Math.round(clamp(data.width, 260, maxW));
+        }
+        if (typeof data.height === 'number' && data.height > 0) {
+          winState.height = Math.round(clamp(data.height, 360, maxH));
+        }
+        if (typeof data.hasUserPosition === 'boolean') {
+          winState.hasUserPosition = data.hasUserPosition;
+        }
+        if (typeof data.x === 'number' && Number.isFinite(data.x)) {
+          winState.x = Math.round(clamp(data.x, 0, Math.max(0, maxW - winState.width)));
+        }
+        if (typeof data.y === 'number' && Number.isFinite(data.y)) {
+          winState.y = Math.round(clamp(data.y, 0, Math.max(0, maxH - winState.height)));
+        }
+        if (data.restoreRect && typeof data.restoreRect === 'object') {
+          winState.restoreRect = {
+            ...data.restoreRect,
+            hasUserPosition: Boolean(data.restoreRect.hasUserPosition ?? data.restoreRect.customPos),
+          };
+        }
+        winState.maximized = Boolean(data.maximized);
+        applyWrapRect();
+        postBoundsToIframe({ commit: false });
+        return;
+      }
+      if (data.type === 'dsh-phone:drag-start') {
+        let preDragRect = null;
+        if (winState.maximized) {
+          const { maxW, maxH } = getStageBounds();
+          const w = clamp(winState.restoreRect?.width || 280, 260, maxW);
+          const h = clamp(winState.restoreRect?.height || 420, 360, maxH);
+          preDragRect = winState.restoreRect
+            ? { ...winState.restoreRect }
+            : { mode: inferModeFromWidth(w), x: winState.x, y: winState.y, width: w, height: h, hasUserPosition: winState.hasUserPosition };
+          const ratioX = typeof data.ratioX === 'number' ? clamp(data.ratioX, 0.15, 0.85) : 0.5;
+          winState.maximized = false;
+          winState.width = Math.round(w);
+          winState.height = Math.round(h);
+          winState.x = Math.round(clamp(maxW * ratioX - w * ratioX, 0, Math.max(0, maxW - w)));
+          winState.y = 6;
+        } else {
+          preDragRect = {
+            mode: winState.mode || inferModeFromWidth(winState.width),
+            x: winState.x,
+            y: winState.y,
+            width: winState.width,
+            height: winState.height,
+            hasUserPosition: winState.hasUserPosition,
+          };
+        }
+        dragOrigin = { startX: winState.x, startY: winState.y, preDragRect };
+        winState.hasUserPosition = true;
+        phoneWrapEl.classList.add('is-dragging');
+        applyWrapRect();
+        return;
+      }
+      if (data.type === 'dsh-phone:drag-move' && dragOrigin) {
+        const { maxW, maxH } = getStageBounds();
+        winState.x = Math.round(clamp(dragOrigin.startX + (Number(data.dx) || 0), 0, Math.max(0, maxW - winState.width)));
+        winState.y = Math.round(clamp(dragOrigin.startY + (Number(data.dy) || 0), 0, Math.max(0, maxH - winState.height)));
+        winState.hasUserPosition = true;
+        applyWrapRect();
+        return;
+      }
+      if (data.type === 'dsh-phone:drag-end') {
+        const prevDrag = dragOrigin;
+        const hitTop = prevDrag && winState.y <= 4;
+        dragOrigin = null;
+        phoneWrapEl.classList.remove('is-dragging');
+        if (hitTop) {
+          toggleMaximize(true, prevDrag.preDragRect || null);
+        } else {
+          postBoundsToIframe({ commit: true });
+        }
+        return;
+      }
+      if (data.type === 'dsh-phone:set-preset') {
+        if (activeResize || dragOrigin) return;
+        if (typeof data.width === 'number' && data.width > 0) winState.width = Math.round(data.width);
+        if (typeof data.height === 'number' && data.height > 0) winState.height = Math.round(data.height);
+        if (winState.maximized && data.maximized !== true) {
+          winState.maximized = false;
+        }
+        applyWrapRect();
+        postBoundsToIframe({ commit: false });
+        return;
+      }
+      if (data.type === 'dsh-phone:shell-state') {
+        if (typeof data.fullscreen === 'boolean') {
+          phoneWrapEl.classList.toggle('is-maximized', data.fullscreen || winState.maximized);
+        }
       }
     });
 
-    createDshQuickbar({
-      containerEl: sidebarEl,
-      api,
+    window.addEventListener('resize', () => {
+      applyWrapRect();
+      postBoundsToIframe();
     });
+    phoneIframeEl.addEventListener('load', () => {
+      applyWrapRect();
+      postBoundsToIframe();
+    });
+
+    syncCollapseUi();
+    applyWrapRect();
+    createDshQuickbar({ containerEl: sidebarEl, api });
   </script>
 </body>
 </html>

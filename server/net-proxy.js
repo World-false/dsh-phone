@@ -31,13 +31,24 @@ function isPrivateIpv4(ip) {
 
 export function isLocalOrPrivateIp(address) {
   if (!address || typeof address !== 'string') return false;
-  const cleaned = address.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const cleaned = address.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
   if (cleaned === '::1' || cleaned === '::' || cleaned === '0:0:0:0:0:0:0:1') return true;
   if (cleaned.startsWith('::ffff:')) {
     const v4 = cleaned.slice('::ffff:'.length);
     if (net.isIPv4(v4)) return isPrivateIpv4(v4);
+    const hexMatch = v4.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1], 16);
+      const lo = parseInt(hexMatch[2], 16);
+      const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      return isPrivateIpv4(ipv4);
+    }
   }
-  if (cleaned.startsWith('fe80:') || cleaned.startsWith('fc') || cleaned.startsWith('fd')) {
+  if (/^0:0:0:0:0:ffff:/i.test(cleaned)) {
+    const tail = cleaned.replace(/^0:0:0:0:0:ffff:/i, '');
+    if (net.isIPv4(tail)) return isPrivateIpv4(tail);
+  }
+  if (/^fe[89ab][0-9a-f]:/i.test(cleaned) || cleaned.startsWith('fc') || cleaned.startsWith('fd')) {
     return true;
   }
   if (net.isIPv4(cleaned)) return isPrivateIpv4(cleaned);
@@ -86,11 +97,14 @@ export function createNetProxy({
   lookup = defaultLookup,
   localTestDomains = null,
 } = {}) {
-  async function checkPermSafe(appId, manifest, permId) {
-    return permissionEngine.checkPermission(appId, manifest, permId);
+  async function checkPermSafe(appId, manifest, permId, grantToken = null) {
+    return permissionEngine.checkPermission(appId, manifest, permId, {
+      grantToken,
+      consumeGrant: true,
+    });
   }
 
-  async function validateTargetUrl(rawUrl, app, mode) {
+  async function validateTargetUrl(rawUrl, app, mode, grantToken = null) {
     let parsed;
     try {
       parsed = new URL(String(rawUrl || ''));
@@ -116,14 +130,14 @@ export function createNetProxy({
         try {
           const ips = await lookup(hostname);
           resolvesToLocal = ips.some((ip) => isLocalOrPrivateIp(ip));
-        } catch {
-          // DNS 解析失败时留给请求阶段报网络错误，若无法解析且未授权也不放行私网
+        } catch (err) {
+          throw createNetError('NET_REQUEST_FAILED', `域名解析失败 (${hostname}): ${err?.message || 'DNS error'}`, 502);
         }
       }
     }
 
     if (resolvesToLocal) {
-      const lanPerm = await checkPermSafe(app.id, manifest, 'net.localLan');
+      const lanPerm = await checkPermSafe(app.id, manifest, 'net.localLan', grantToken);
       if (!lanPerm?.allowed) {
         throw createNetError(
           lanPerm?.code || 'LOCAL_LAN_FORBIDDEN',
@@ -132,12 +146,19 @@ export function createNetProxy({
           { permissionId: 'net.localLan', details: lanPerm }
         );
       }
+      // 仅本地/局域网访问且已在清单声明 net.localLan 时，放行通过，不强制要求额外申报外网域名白名单
+      let connectUrl = parsed;
+      if (mappedBaseUrl) {
+        const base = new URL(mappedBaseUrl);
+        connectUrl = new URL(parsed.pathname + parsed.search, base);
+      }
+      return { parsed, connectUrl };
     }
 
-    const unrestricted = await checkPermSafe(app.id, manifest, 'net.unrestricted');
+    const unrestricted = await checkPermSafe(app.id, manifest, 'net.unrestricted', grantToken);
     if (!unrestricted?.allowed) {
       const scopedPermId = mode === 'media' ? 'net.mediaProxy' : 'net.whitelist';
-      const scopedPerm = await checkPermSafe(app.id, manifest, scopedPermId);
+      const scopedPerm = await checkPermSafe(app.id, manifest, scopedPermId, grantToken);
       if (!scopedPerm?.allowed) {
         throw createNetError(
           scopedPerm?.code || 'PERMISSION_DENIED',
@@ -147,7 +168,7 @@ export function createNetProxy({
         );
       }
 
-      if (!resolvesToLocal && !isWhitelistedHost(hostname, manifest.whitelistDomains || [])) {
+      if (!isWhitelistedHost(hostname, manifest.whitelistDomains || [])) {
         throw createNetError(
           'DOMAIN_NOT_WHITELISTED',
           `域名 ${hostname} 不在应用清单 whitelistDomains 白名单内`,
@@ -195,17 +216,27 @@ export function createNetProxy({
     });
   }
 
-  async function requestWithValidatedRedirects({ app, initialUrl, method, headers, bodyBuffer, mode }) {
+  async function requestWithValidatedRedirects({ app, initialUrl, method, headers, bodyBuffer, mode, grantToken = null }) {
     let currentUrl = initialUrl;
     let currentMethod = method;
     let currentBody = bodyBuffer;
+    let currentHeaders = { ...headers };
+    const initialOrigin = new URL(initialUrl).origin;
 
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-      const { connectUrl } = await validateTargetUrl(currentUrl, app, mode);
+      const { connectUrl, parsed } = await validateTargetUrl(currentUrl, app, mode, grantToken);
+      if (parsed.origin !== initialOrigin) {
+        for (const k of Object.keys(currentHeaders)) {
+          const lower = k.toLowerCase();
+          if (lower === 'authorization' || lower === 'cookie' || lower === 'proxy-authorization') {
+            delete currentHeaders[k];
+          }
+        }
+      }
       const upstreamRes = await openUpstreamRequest({
         connectUrl,
         method: currentMethod,
-        headers,
+        headers: currentHeaders,
         bodyBuffer: currentBody,
       });
 
@@ -228,7 +259,7 @@ export function createNetProxy({
     }
   }
 
-  async function handleRequest(appId, { url, method = 'GET', headers = {}, body } = {}) {
+  async function handleRequest(appId, { url, method = 'GET', headers = {}, body } = {}, options = {}) {
     const app = await appManager.getApp(appId);
     if (!app) {
       throw createNetError('APP_NOT_FOUND', `应用不存在: ${appId}`, 404);
@@ -269,6 +300,7 @@ export function createNetProxy({
       headers: cleanHeaders,
       bodyBuffer,
       mode: 'request',
+      grantToken: options?.grantToken || null,
     });
 
     const chunks = [];
@@ -303,7 +335,7 @@ export function createNetProxy({
     };
   }
 
-  async function handleMediaProxy(appId, req, res, urlObj) {
+  async function handleMediaProxy(appId, req, res, urlObj, options = {}) {
     const app = await appManager.getApp(appId);
     if (!app) {
       throw createNetError('APP_NOT_FOUND', `应用不存在: ${appId}`, 404);
@@ -326,6 +358,7 @@ export function createNetProxy({
       headers: forwardHeaders,
       bodyBuffer: null,
       mode: 'media',
+      grantToken: options?.grantToken || null,
     });
 
     const passHeaders = {};

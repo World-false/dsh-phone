@@ -48,6 +48,39 @@ function createAppError(code, message, extra = {}) {
   return err;
 }
 
+function compareVersions(a, b) {
+  const pa = String(a || '0.0.0').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '0.0.0').split('.').map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const va = pa[i] || 0;
+    const vb = pb[i] || 0;
+    if (va > vb) return 1;
+    if (va < vb) return -1;
+  }
+  return 0;
+}
+
+function renameWithRetrySync(srcPath, destPath) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      fs.renameSync(srcPath, destPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (err?.code !== 'EPERM' && err?.code !== 'EBUSY' && err?.code !== 'EACCES') {
+        throw err;
+      }
+      const until = Date.now() + 25 * (attempt + 1);
+      while (Date.now() < until) {
+        // brief retry wait for Windows handle release
+      }
+    }
+  }
+  throw lastErr;
+}
+
 function copyDirRecursive(srcDir, destDir) {
   ensureDir(destDir);
   const dirents = fs.readdirSync(srcDir, { withFileTypes: true });
@@ -315,100 +348,153 @@ export function createAppManager({
     return withResolvedPackage(sourceInput, (pkgRoot) => {
       const manifest = assertValidManifest(pkgRoot);
       const readability = checkSourceReadability(pkgRoot);
-      const preview = permissionEngine.buildInstallPreview(manifest);
       const targetAppDir = resolveSafePath(appsInstalledRoot, manifest.id);
       const isUpgrade = fs.existsSync(targetAppDir);
+      let existingVersion = null;
+      let existingPermissions = null;
+      if (isUpgrade) {
+        const oldManifest = readJsonSafe(path.join(targetAppDir, 'manifest.json'), null);
+        existingVersion = oldManifest?.version || null;
+        existingPermissions = permissionEngine.getAppPermissions(manifest.id, null);
+      }
+      const preview = permissionEngine.buildInstallPreview(manifest, existingPermissions);
 
       return {
         manifest,
         preview,
         readability,
-        isUpgrade
+        isUpgrade,
+        existingVersion,
+        existingPermissions: existingPermissions?.permissions || null,
+        existingPromptAfterDeny:
+          typeof existingPermissions?.promptAfterDeny === 'boolean'
+            ? existingPermissions.promptAfterDeny
+            : null
       };
     });
   }
 
   async function installApp({ sourcePath, zipBuffer, zipBase64, decisions, promptAfterDeny } = {}) {
     const resolvedInput = { sourcePath, zipBuffer, zipBase64 };
-    const inspected = withResolvedPackage(resolvedInput, (pkgRoot) => {
-      const manifest = assertValidManifest(pkgRoot);
-      const readability = checkSourceReadability(pkgRoot);
-      if (!readability.ok) {
-        throw createAppError(
-          'OBFUSCATED_CODE',
-          `源码明文可读检查未通过：${readability.issues.map((i) => `${i.file}: ${i.reason}`).join('; ')}`,
-          { issues: readability.issues, statusCode: 400 }
-        );
-      }
-
-      const appId = manifest.id;
-      const targetAppDir = resolveSafePath(appsInstalledRoot, appId);
-      const isUpgrade = fs.existsSync(targetAppDir);
-
-      return { manifest, appId, targetAppDir, isUpgrade, pkgRootSnapshot: isUpgrade };
-    });
-
-    const { manifest, appId, targetAppDir, isUpgrade } = inspected;
-
-    if (isUpgrade) {
-      await hooks?.onBeforeUpgrade?.(appId);
-    }
-
     ensureDir(appsInstalledRoot);
-    const stagingDir = path.join(appsInstalledRoot, `.staging-${appId}-${Date.now()}`);
+    const stamp = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    let stagingDir = null;
+    let inspected = null;
 
     try {
-      withResolvedPackage(resolvedInput, (pkgRoot) => {
+      inspected = withResolvedPackage(resolvedInput, (pkgRoot) => {
+        const manifest = assertValidManifest(pkgRoot);
+        const readability = checkSourceReadability(pkgRoot);
+        if (!readability.ok) {
+          throw createAppError(
+            'OBFUSCATED_CODE',
+            `源码明文可读检查未通过：${readability.issues.map((i) => `${i.file}: ${i.reason}`).join('; ')}`,
+            { issues: readability.issues, statusCode: 400 }
+          );
+        }
+
+        const appId = manifest.id;
+        const targetAppDir = resolveSafePath(appsInstalledRoot, appId);
+        const isUpgrade = fs.existsSync(targetAppDir);
+
+        // Validate decisions upfront before touching installed code.
+        if (decisions !== undefined && decisions !== null) {
+          const validated = permissionEngine.validateManifestPermissions(manifest);
+          if (typeof decisions !== 'object' || Array.isArray(decisions)) {
+            throw createAppError('INVALID_PARAMS', 'decisions 必须是对象', { statusCode: 400 });
+          }
+          for (const [permId, st] of Object.entries(decisions)) {
+            if (!validated.declaredIds.has(permId)) {
+              throw createAppError('NOT_DECLARED', `权限 ${permId} 未在应用清单中声明`, {
+                permissionId: permId,
+                statusCode: 400
+              });
+            }
+            if (st !== 'allow' && st !== 'deny' && st !== 'ask') {
+              throw createAppError('INVALID_PARAMS', `非法的权限状态 (${permId})：${st}`, {
+                statusCode: 400
+              });
+            }
+          }
+        }
+
+        stagingDir = path.join(appsInstalledRoot, `.staging-${appId}-${stamp}`);
         copyDirRecursive(pkgRoot, stagingDir);
+
+        return { manifest, appId, targetAppDir, isUpgrade };
       });
 
-      if (fs.existsSync(targetAppDir)) {
-        removeDirSafe(targetAppDir, appsInstalledRoot);
+      const { manifest, appId, targetAppDir, isUpgrade } = inspected;
+
+      if (isUpgrade) {
+        await hooks?.onBeforeUpgrade?.(appId);
       }
-      fs.renameSync(stagingDir, targetAppDir);
-    } catch (err) {
-      if (fs.existsSync(stagingDir)) {
+
+      const backupDir = path.join(appsInstalledRoot, `.backup-${appId}-${stamp}`);
+      let movedOldToBackup = false;
+
+      try {
+        if (fs.existsSync(targetAppDir)) {
+          renameWithRetrySync(targetAppDir, backupDir);
+          movedOldToBackup = true;
+        }
+        renameWithRetrySync(stagingDir, targetAppDir);
+        stagingDir = null;
+        if (movedOldToBackup && fs.existsSync(backupDir)) {
+          removeDirSafe(backupDir, appsInstalledRoot);
+        }
+      } catch (swapErr) {
+        if (movedOldToBackup && fs.existsSync(backupDir) && !fs.existsSync(targetAppDir)) {
+          try {
+            renameWithRetrySync(backupDir, targetAppDir);
+          } catch {
+            // Preserve backupDir on disk if automatic rollback also hits OS lock.
+          }
+        }
+        throw swapErr;
+      }
+
+      // Initialize or upgrade permissions (preserving existing grants/denials on upgrade).
+      permissionEngine.initAppPermissions(appId, manifest, decisions, promptAfterDeny);
+
+      // Update install metadata without touching storage/cache/windowState.
+      const metaMap = readJsonSafe(appsMetaPath, {});
+      const now = new Date().toISOString();
+      metaMap[appId] = {
+        installedAt: metaMap[appId]?.installedAt || now,
+        updatedAt: now
+      };
+      writeJsonAtomic(appsMetaPath, metaMap);
+
+      // Ensure desktop layout registers the app while preserving existing order on upgrade.
+      if (configStore) {
+        const layout = configStore.getDesktopLayout();
+        let changed = false;
+        if (!layout.order.includes(appId)) {
+          layout.order.push(appId);
+          changed = true;
+        }
+        if (manifest.category && layout.categories[appId] !== manifest.category) {
+          layout.categories[appId] = manifest.category;
+          changed = true;
+        }
+        if (changed) {
+          configStore.saveDesktopLayout(layout);
+        }
+      }
+
+      const appRecord = getApp(appId, { includeCache: true });
+      await hooks?.onAfterInstall?.(appRecord, { isUpgrade });
+
+      return {
+        ...appRecord,
+        isUpgrade
+      };
+    } finally {
+      if (stagingDir && fs.existsSync(stagingDir)) {
         fs.rmSync(stagingDir, { recursive: true, force: true });
       }
-      throw err;
     }
-
-    // Initialize or upgrade permissions (preserving existing grants/denials on upgrade).
-    permissionEngine.initAppPermissions(appId, manifest, decisions, promptAfterDeny);
-
-    // Update install metadata without touching storage/cache/windowState.
-    const metaMap = readJsonSafe(appsMetaPath, {});
-    const now = new Date().toISOString();
-    metaMap[appId] = {
-      installedAt: metaMap[appId]?.installedAt || now,
-      updatedAt: now
-    };
-    writeJsonAtomic(appsMetaPath, metaMap);
-
-    // Ensure desktop layout registers the app while preserving existing order on upgrade.
-    if (configStore) {
-      const layout = configStore.getDesktopLayout();
-      let changed = false;
-      if (!layout.order.includes(appId)) {
-        layout.order.push(appId);
-        changed = true;
-      }
-      if (manifest.category && layout.categories[appId] !== manifest.category) {
-        layout.categories[appId] = manifest.category;
-        changed = true;
-      }
-      if (changed) {
-        configStore.saveDesktopLayout(layout);
-      }
-    }
-
-    const appRecord = getApp(appId);
-    await hooks?.onAfterInstall?.(appRecord, { isUpgrade });
-
-    return {
-      ...appRecord,
-      isUpgrade
-    };
   }
 
   function getAppDir(appId) {
@@ -418,7 +504,7 @@ export function createAppManager({
     return resolveSafePath(appsInstalledRoot, appId);
   }
 
-  function getApp(appId) {
+  function getApp(appId, { includeCache = false } = {}) {
     const appDir = getAppDir(appId);
     const manifestPath = path.join(appDir, 'manifest.json');
     if (!fs.existsSync(manifestPath)) {
@@ -434,7 +520,10 @@ export function createAppManager({
     const meta = metaMap[appId] || {};
     const permissions = permissionEngine.getAppPermissions(appId, manifest);
     const windowState = storageManager ? storageManager.getWindowState(appId) : null;
-    const cache = storageManager ? storageManager.getCacheStats(appId) : { appId, bytes: 0, fileCount: 0 };
+    const cache =
+      includeCache && storageManager
+        ? storageManager.getCacheStats(appId)
+        : { appId, bytes: 0, fileCount: 0 };
 
     return {
       id: appId,
@@ -447,7 +536,7 @@ export function createAppManager({
     };
   }
 
-  function listApps() {
+  function listApps({ includeCache = true } = {}) {
     if (!fs.existsSync(appsInstalledRoot)) {
       return [];
     }
@@ -462,7 +551,7 @@ export function createAppManager({
       if (!MANIFEST_ID_PATTERN.test(dirent.name)) {
         continue;
       }
-      const app = getApp(dirent.name);
+      const app = getApp(dirent.name, { includeCache });
       if (app) {
         apps.push(app);
       }
@@ -482,6 +571,32 @@ export function createAppManager({
     }
 
     return apps;
+  }
+
+  function listBundledUpdates(bundledAppsDir = path.join(PROJECT_ROOT, 'apps'), appIds = ['note-book', 'music', 'hongguo']) {
+    const items = [];
+    for (const appId of appIds) {
+      const sourcePath = path.join(bundledAppsDir, appId);
+      const manifestPath = path.join(sourcePath, 'manifest.json');
+      if (!fs.existsSync(manifestPath)) continue;
+      const bundledManifest = readJsonSafe(manifestPath, null);
+      if (!bundledManifest) continue;
+      const installedApp = getApp(appId, { includeCache: false });
+      const installedVersion = installedApp?.manifest?.version || null;
+      const bundledVersion = bundledManifest.version || '1.0.0';
+      const hasUpdate = Boolean(installedApp) && compareVersions(bundledVersion, installedVersion) > 0;
+      items.push({
+        id: appId,
+        name: bundledManifest.name || appId,
+        description: bundledManifest.description || '',
+        installed: Boolean(installedApp),
+        installedVersion,
+        bundledVersion,
+        hasUpdate,
+        sourcePath
+      });
+    }
+    return items;
   }
 
   async function uninstallApp(appId) {
@@ -539,6 +654,7 @@ export function createAppManager({
     inspectPackage,
     installApp,
     listApps,
+    listBundledUpdates,
     getApp,
     getAppDir,
     uninstallApp

@@ -1,8 +1,8 @@
 {
   "id": "music",
   "name": "音乐",
-  "version": "1.0.0",
-  "description": "在线搜歌、随便听听热榜、同步滚动歌词、歌单收藏与本地音频播放，支持后台不断音与两级音量实时联动。",
+  "version": "1.2.1",
+  "description": "精致日常音乐播放器：在线搜歌、榜单、同步歌词、歌单收藏与本地音频（支持隐私可控的副本收藏、后台保活与两级音量联动）。",
   "category": "media",
   "entry": "index.html",
   "icon": "icon.svg",

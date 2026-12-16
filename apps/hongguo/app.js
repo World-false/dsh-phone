@@ -45,6 +45,10 @@
       fullscreen: '全屏',
       aiRunning: '助手忙碌中',
       aiPausedTitle: '助手已完成回复，已自动暂停',
+      aiToggleOn: '助手暂停:开',
+      aiToggleOff: '助手暂停:关',
+      aiToggleTitle: '助手回复完成时自动暂停（需授权助手状态）',
+      continueWatch: '继续观看',
       resumePlay: '继续看',
       resumedAt: (t) => `从 ${t} 继续播放`,
       switchedSource: (name) => `已切换到「${name}」片源`,
@@ -83,6 +87,10 @@
       fullscreen: 'Fullscreen',
       aiRunning: 'AI working',
       aiPausedTitle: 'Assistant replied, paused',
+      aiToggleOn: 'AutoPause:On',
+      aiToggleOff: 'AutoPause:Off',
+      aiToggleTitle: 'Pause when assistant finishes replying',
+      continueWatch: 'Resume',
       resumePlay: 'Resume',
       resumedAt: (t) => `Resumed at ${t}`,
       switchedSource: (name) => `Switched to ${name}`,
@@ -129,10 +137,19 @@
     currentTime: 0,
     controlsIdle: false,
     aiRunning: false,
+    aiAutoPause: false,
+    assistantBlocked: false,
+    pipActive: false,
+    shellFullscreen: false,
     pausedByFinish: false,
     toast: '',
     lastWidth: typeof window !== 'undefined' ? window.innerWidth : 280,
-    storageData: { version: 1, source: 'hongguo', rate: 1, history: { hongguo: [], hghub: [] } },
+    storageLoaded: false,
+    storagePendingDirty: false,
+    storageEditRev: 0,
+    storageSavedRev: 0,
+    inFlightStorageSave: null,
+    storageData: { version: 1, source: 'hongguo', rate: 1, aiAutoPause: false, history: { hongguo: [], hghub: [] } },
   };
 
   const root = document.getElementById('app');
@@ -216,13 +233,46 @@
     state.storageData.history[source] = list.slice(0, HISTORY_MAX);
   }
 
-  function flushStorage() {
+  async function flushStorage() {
     window.clearTimeout(saveTimer);
     saveTimer = 0;
-    sdk.storage?.set?.(STORAGE_KEY, state.storageData).catch(() => {});
+    if (!state.storageLoaded) {
+      state.storagePendingDirty = true;
+      return { ok: false, error: '存储权限未开启或原有历史格式异常，暂未落盘' };
+    }
+    if (state.inFlightStorageSave) {
+      const res = await state.inFlightStorageSave;
+      if (state.storagePendingDirty || state.storageSavedRev < state.storageEditRev) {
+        return flushStorage();
+      }
+      return res;
+    }
+    state.inFlightStorageSave = (async () => {
+      try {
+        while (state.storageSavedRev < state.storageEditRev || state.storagePendingDirty) {
+          const targetRev = Math.max(state.storageEditRev, state.storageSavedRev + 1);
+          state.storageEditRev = targetRev;
+          await sdk.storage?.set?.(STORAGE_KEY, state.storageData);
+          state.storageSavedRev = targetRev;
+          if (state.storageSavedRev >= state.storageEditRev) {
+            state.storagePendingDirty = false;
+            break;
+          }
+        }
+        return { ok: true };
+      } catch (err) {
+        state.storagePendingDirty = true;
+        return { ok: false, error: err?.message || '保存观看历史失败' };
+      } finally {
+        state.inFlightStorageSave = null;
+      }
+    })();
+    return state.inFlightStorageSave;
   }
 
   function scheduleStorageFlush() {
+    state.storageEditRev += 1;
+    state.storagePendingDirty = true;
     if (saveTimer !== 0) return;
     saveTimer = window.setTimeout(flushStorage, 500);
   }
@@ -241,8 +291,13 @@
       updatedAt: Date.now(),
     });
     setHistoryList(list, state.source);
-    if (forceWrite) flushStorage();
-    else scheduleStorageFlush();
+    if (forceWrite) {
+      state.storageEditRev += 1;
+      state.storagePendingDirty = true;
+      void flushStorage();
+    } else {
+      scheduleStorageFlush();
+    }
   }
 
   async function callBackend(method, params) {
@@ -318,7 +373,7 @@
       state.searchCursor = '';
       state.searchHasMore = false;
       state.searchError = '';
-      render();
+      renderBodyOnly();
     }
     try {
       const cursor = append ? state.searchCursor : '';
@@ -344,7 +399,7 @@
       state.searchStatus = 'error';
       state.searchError = isAuthError(error) ? t.hostDenied : error?.message || String(error);
     }
-    render();
+    renderBodyOnly();
   }
 
   function handleNextBatch() {
@@ -398,7 +453,7 @@
     state.view = 'player';
     state.series = item;
     state.showHistory = false;
-    state.showEpisodes = false;
+    state.showEpisodes = state.lastWidth >= 560;
     state.episodesStatus = 'loading';
     state.episodes = [];
     state.episodesError = '';
@@ -472,15 +527,34 @@
     }
   }
 
+  function isEffectiveVideoMuted() {
+    const mixer = sdk.audio?.getVolumeState?.();
+    return Boolean(state.muted || mixer?.masterMuted || mixer?.appMuted);
+  }
+
   function attachActiveSource() {
     const chosen = state.sources.find((one) => one.definition === state.quality) || state.sources[0];
     if (!chosen) return;
     state.playStatus = 'loading';
     renderStageOverlay();
-    video.muted = state.muted;
+    video.muted = isEffectiveVideoMuted();
     video.playbackRate = state.rate;
     video.src = chosen.url;
     video.load();
+    if (state.pipActive && sdk.ui?.updatePipVideo) {
+      video.pause();
+      video.muted = true;
+      void sdk.ui.updatePipVideo({
+        src: chosen.url,
+        title: `${state.series?.title || '红果'} · 第${state.currentEp?.number || 1}集`,
+        currentTime: resumeTargetSec || 0,
+        playbackRate: state.rate,
+        muted: state.muted,
+      }).catch(() => {});
+      state.playStatus = 'ready';
+      renderStageOverlay();
+      return;
+    }
     video.play().catch(() => {
       state.playStatus = 'ready';
       renderStageOverlay();
@@ -545,7 +619,11 @@
 
   function toggleMute() {
     state.muted = !state.muted;
-    video.muted = state.muted;
+    if (!state.pipActive) {
+      video.muted = isEffectiveVideoMuted();
+    } else if (sdk.ui?.updatePipVideo) {
+      void sdk.ui.updatePipVideo({ muted: state.muted }).catch(() => {});
+    }
     if (muteBtnRef) {
       clearChildren(muteBtnRef);
       muteBtnRef.appendChild(icon(state.muted ? 'mute' : 'volume', 14));
@@ -553,18 +631,45 @@
   }
 
   function togglePip() {
+    if (state.pipActive && sdk.ui?.closePipVideo) {
+      void sdk.ui.closePipVideo().catch(() => {});
+      state.pipActive = false;
+      video.muted = isEffectiveVideoMuted();
+      syncPlayButton();
+      return;
+    }
     if (video.src && sdk.ui?.openPipVideo) {
+      const wasPlaying = !video.paused;
+      const currentAt = Number.isFinite(video.currentTime) ? video.currentTime : state.currentTime || 0;
+      // 交接播放权给悬浮小窗前先暂停并静音主播放器，防止双音轨同时运行
+      video.pause();
+      video.muted = true;
+      state.pipActive = true;
       sdk.ui
         .openPipVideo({
           src: video.src,
-          title: state.series?.title || '红果',
-          currentTime: video.currentTime || 0,
+          title: `${state.series?.title || '红果'}${state.currentEp ? ` · 第${state.currentEp.number || 1}集` : ''}`,
+          currentTime: currentAt,
+          playbackRate: state.rate,
+          muted: state.muted,
         })
-        .catch(() => {
+        .catch((err) => {
+          state.pipActive = false;
+          video.muted = isEffectiveVideoMuted();
+          if (isAuthError(err)) {
+            showToast('未开启“视频悬浮小窗”权限');
+            if (wasPlaying) {
+              void video.play().catch(() => {});
+            }
+            syncPlayButton();
+            return;
+          }
           if (document.pictureInPictureEnabled) {
             video.requestPictureInPicture().catch(() => {});
           }
+          syncPlayButton();
         });
+      syncPlayButton();
       return;
     }
     if (!document.pictureInPictureEnabled) return;
@@ -573,10 +678,27 @@
   }
 
   function toggleFullscreen() {
+    if (sdk.ui?.setFullscreen) {
+      const next = !state.shellFullscreen;
+      sdk.ui
+        .setFullscreen(next)
+        .then(() => {
+          state.shellFullscreen = next;
+        })
+        .catch((err) => {
+          if (isAuthError(err)) {
+            showToast('未开启“全屏显示”权限');
+            return;
+          }
+          if (!stageRef) return;
+          if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+          else if (stageRef.requestFullscreen) stageRef.requestFullscreen().catch(() => {});
+        });
+      return;
+    }
     if (!stageRef) return;
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     else if (stageRef.requestFullscreen) stageRef.requestFullscreen().catch(() => {});
-    sdk.ui?.setFullscreen?.(!document.fullscreenElement).catch(() => {});
   }
 
   function bumpControls() {
@@ -594,7 +716,7 @@
   }
 
   function handleAssistantBusyChange(nowRunning) {
-    if (wasAgentRunning && !nowRunning && !video.paused) {
+    if (state.aiAutoPause && wasAgentRunning && !nowRunning && !video.paused) {
       video.pause();
       state.pausedByFinish = true;
       renderNotice();
@@ -607,21 +729,29 @@
   }
 
   async function checkAgentRunning() {
-    if (!sdk.dsh?.getAssistantStatus) return;
+    if (!state.aiAutoPause || state.assistantBlocked || !sdk.dsh?.getAssistantStatus) return;
     try {
       const data = await sdk.dsh.getAssistantStatus();
       handleAssistantBusyChange(Boolean(data?.busy));
-    } catch {
-      // 未开启 dsh.readStatus 时静默跳过
+    } catch (err) {
+      if (isAuthError(err)) {
+        state.assistantBlocked = true;
+        state.aiAutoPause = false;
+        state.storageData.aiAutoPause = false;
+        window.clearInterval(agentTimer);
+        agentTimer = 0;
+        showToast('未开启助手状态权限，已关闭自动暂停，可安心继续看剧');
+        render();
+      }
     }
   }
 
   function syncAgentPolling() {
-    const shouldPoll = state.view === 'player' && !video.paused;
+    const shouldPoll = state.aiAutoPause && !state.assistantBlocked && state.view === 'player' && !video.paused;
     if (shouldPoll && agentTimer === 0) {
       void checkAgentRunning();
       agentTimer = window.setInterval(checkAgentRunning, AGENT_POLL_MS);
-    } else if (!shouldPoll && agentTimer !== 0) {
+    } else if ((!shouldPoll || state.assistantBlocked) && agentTimer !== 0) {
       window.clearInterval(agentTimer);
       agentTimer = 0;
     }
@@ -901,13 +1031,40 @@
     }
     const start = state.feedPage * PAGE_SIZE;
     const slice = state.feedItems.slice(start, start + PAGE_SIZE);
+    const listWrap = [];
+    const recentFirst = historyList(state.source)[0];
+    if (recentFirst) {
+      listWrap.push(
+        el(
+          'div',
+          {
+            class: 'hg-continue-bar',
+            onClick: () =>
+              void openSeries({
+                id: recentFirst.seriesId,
+                title: recentFirst.title,
+                cover: recentFirst.cover,
+                episodes: recentFirst.episodes,
+              }),
+          },
+          [
+            el('div', {
+              class: 'hg-continue-info',
+              text: `${t.continueWatch}：${recentFirst.title} · ${t.episodeLabel(recentFirst.number || 1)} (${formatTime(recentFirst.position || 0)})`,
+            }),
+            el('span', { class: 'hg-continue-tag', text: t.resumePlay }),
+          ],
+        ),
+      );
+    }
     const grid = el('div', { class: 'hg-grid' }, slice.map((item) =>
       el('button', { type: 'button', class: 'hg-card', onClick: () => void openSeries(item) }, [
         createPoster(item.cover, item.title, item.episodes),
         el('span', { class: 'hg-card-title', text: item.title || item.id }),
       ]),
     ));
-    body.appendChild(el('div', { class: 'hg-scroll' }, [grid]));
+    listWrap.push(grid);
+    body.appendChild(el('div', { class: 'hg-scroll' }, listWrap));
   }
 
   function renderBodyOnly() {
@@ -940,6 +1097,8 @@
               onClick: (event) => {
                 event.stopPropagation();
                 setHistoryList(historyList(state.source).filter((one) => one.seriesId !== row.seriesId), state.source);
+                state.storageEditRev += 1;
+                state.storagePendingDirty = true;
                 flushStorage();
                 render();
               },
@@ -959,6 +1118,8 @@
                 text: t.clearHistory,
                 onClick: () => {
                   setHistoryList([], state.source);
+                  state.storageEditRev += 1;
+                  state.storagePendingDirty = true;
                   flushStorage();
                   render();
                 },
@@ -1072,6 +1233,21 @@
       aiBadgeRef,
       el('button', {
         type: 'button',
+        class: 'hg-ai-toggle',
+        dataset: { on: state.aiAutoPause ? 'true' : 'false' },
+        title: t.aiToggleTitle,
+        text: state.aiAutoPause ? t.aiToggleOn : t.aiToggleOff,
+        onClick: () => {
+          state.assistantBlocked = false;
+          state.aiAutoPause = !state.aiAutoPause;
+          state.storageData.aiAutoPause = state.aiAutoPause;
+          scheduleStorageFlush();
+          render();
+          if (state.aiAutoPause) void checkAgentRunning();
+        },
+      }),
+      el('button', {
+        type: 'button',
         class: 'hg-btn',
         text: t.episodes,
         onClick: () => {
@@ -1175,7 +1351,7 @@
     }, [video, stageMsgRef, noticeHostRef, controlsRef]);
 
     const body = el('div', { class: 'hg-player-body' }, [stageRef]);
-    if (state.showEpisodes || state.lastWidth >= 440) {
+    if (state.showEpisodes) {
       body.appendChild(renderEpisodeSheet());
     }
     return el('div', { class: 'hg-view' }, [head, body]);
@@ -1212,59 +1388,174 @@
     if (permissionId === 'system.localBackend' && permState === 'allow' && state.feedNeedsAuth) {
       void loadFeed(true);
     }
+    if (permissionId === 'dsh.readStatus' && permState === 'allow') {
+      state.assistantBlocked = false;
+    } else if (permissionId === 'dsh.readStatus' && permState !== 'allow') {
+      state.assistantBlocked = true;
+      state.aiAutoPause = false;
+      syncAgentPolling();
+    }
+    if (permissionId === 'storage.private' && permState === 'allow' && !state.storageLoaded) {
+      void loadStorageFromDisk();
+    }
+    if (permissionId === 'ui.pip' && permState !== 'allow' && state.pipActive) {
+      state.pipActive = false;
+      video.muted = isEffectiveVideoMuted();
+      video.pause();
+      syncPlayButton();
+    }
   });
 
   sdk.events?.on?.('dshAssistantStateChanged', (payload) => {
     handleAssistantBusyChange(Boolean(payload?.busy));
   });
 
-  window.addEventListener('resize', () => {
-    const prevWide = state.lastWidth >= 440;
-    state.lastWidth = window.innerWidth;
-    if (state.view === 'player' && prevWide !== (state.lastWidth >= 440)) {
-      render();
+  sdk.events?.on?.('backgroundStateChanged', (payload) => {
+    const inBg = Boolean(payload?.background || payload?.inBackground);
+    if (inBg && !payload?.keepAlive && !state.pipActive && !video.paused) {
+      video.pause();
+      if (state.series && state.currentEp) {
+        void saveProgress(state.series, state.currentEp, video.currentTime, true);
+      }
+      syncPlayButton();
     }
+  });
+
+  sdk.events?.on?.('pipStateChanged', (snap) => {
+    if (!snap) return;
+    if (typeof snap.playbackRate === 'number' && Number.isFinite(snap.playbackRate)) {
+      state.rate = snap.playbackRate;
+      video.playbackRate = state.rate;
+    }
+    if (typeof snap.localMuted === 'boolean') {
+      state.muted = snap.localMuted;
+    }
+    if (typeof snap.currentTime === 'number' && Number.isFinite(snap.currentTime)) {
+      state.currentTime = snap.currentTime;
+      if (state.series && state.currentEp) {
+        saveProgress(state.series, state.currentEp, snap.currentTime, snap.active === false);
+      }
+      updateProgressUi();
+    }
+    if (snap.active === false) {
+      state.pipActive = false;
+      video.muted = isEffectiveVideoMuted();
+      try {
+        if (typeof snap.currentTime === 'number' && Number.isFinite(snap.currentTime)) {
+          video.currentTime = snap.currentTime;
+        }
+      } catch {
+        // ignore seek before ready
+      }
+      if (snap.revoked) {
+        video.pause();
+        showToast('悬浮播放权限已关闭，小窗已停止');
+      } else if (snap.jumpedBack && !snap.paused) {
+        void video.play().catch(() => {});
+      }
+      syncPlayButton();
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    state.lastWidth = window.innerWidth;
   });
 
   window.addEventListener('pagehide', () => {
     window.clearInterval(agentTimer);
     window.clearTimeout(searchTimer);
     window.clearTimeout(idleTimer);
-    if (state.series && state.currentEp) saveProgress(state.series, state.currentEp, video.currentTime, true);
+    if (state.series && state.currentEp) void saveProgress(state.series, state.currentEp, video.currentTime, true);
   });
 
-  async function withTimeout(promise, ms = 1500) {
-    if (!promise || typeof promise.then !== 'function') return null;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && state.series && state.currentEp) {
+      void saveProgress(state.series, state.currentEp, video.currentTime, true);
+    }
+  });
+
+  if (typeof sdk.lifecycle?.onBeforeClose === 'function') {
+    sdk.lifecycle.onBeforeClose(async () => {
+      if (state.series && state.currentEp) {
+        saveProgress(state.series, state.currentEp, video.currentTime, false);
+      }
+      if (state.inFlightStorageSave) {
+        const res = await state.inFlightStorageSave;
+        if (state.storagePendingDirty || state.storageSavedRev < state.storageEditRev) {
+          return flushStorage();
+        }
+        return res;
+      }
+      if (state.storagePendingDirty || saveTimer !== 0 || state.storageSavedRev < state.storageEditRev) {
+        return flushStorage();
+      }
+      return { ok: true };
+    });
+  }
+
+  async function withTimeoutResult(promise, ms = 3500) {
+    if (!promise || typeof promise.then !== 'function') return { ok: true, value: null };
     return Promise.race([
-      promise.catch(() => null),
-      new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+      promise.then((value) => ({ ok: true, value })).catch((err) => ({ ok: false, err })),
+      new Promise((resolve) => setTimeout(() => resolve({ ok: false, timeout: true }), ms)),
     ]);
   }
 
-  async function boot() {
-    try {
-      const app = await withTimeout(sdk.device?.getAppearance?.(), 1500);
-      if (app?.theme) applyTheme(app.theme);
-      if (app?.lang) applyLocale(app.lang);
-    } catch {
-      // 忽略外观读取异常
+  async function loadStorageFromDisk() {
+    const res = await withTimeoutResult(sdk.storage?.get?.(STORAGE_KEY), 3500);
+    if (!res.ok) {
+      state.storageLoaded = false;
+      return;
     }
-    try {
-      const saved = await withTimeout(sdk.storage?.get?.(STORAGE_KEY), 1500);
-      if (saved && typeof saved === 'object') {
-        state.storageData = {
-          version: 1,
-          source: saved.source === 'hghub' ? 'hghub' : 'hongguo',
-          rate: RATES.includes(Number(saved.rate)) ? Number(saved.rate) : 1,
-          history: saved.history && typeof saved.history === 'object' ? saved.history : { hongguo: [], hghub: [] },
-        };
-        state.source = state.storageData.source;
-        state.rate = state.storageData.rate;
+    const saved = res.value;
+    const pending = state.storagePendingDirty ? state.storageData : null;
+    if (saved !== undefined && saved !== null) {
+      if (typeof saved !== 'object' || Array.isArray(saved) || (saved.history !== undefined && (typeof saved.history !== 'object' || Array.isArray(saved.history)))) {
+        state.storageLoaded = false;
+        showToast('检测到已有观看历史格式异常，已暂停写入以保护原记录');
+        return;
       }
-    } catch {
-      // 回退空历史
+      const diskHistory = saved.history && typeof saved.history === 'object'
+        ? {
+            hongguo: Array.isArray(saved.history.hongguo) ? saved.history.hongguo : [],
+            hghub: Array.isArray(saved.history.hghub) ? saved.history.hghub : [],
+          }
+        : { hongguo: [], hghub: [] };
+      if (pending && pending.history) {
+        for (const src of ['hongguo', 'hghub']) {
+          const diskList = Array.isArray(diskHistory[src]) ? diskHistory[src] : [];
+          const localList = Array.isArray(pending.history[src]) ? pending.history[src] : [];
+          const seen = new Set(localList.map((r) => String(r.seriesId)));
+          diskHistory[src] = [...localList, ...diskList.filter((r) => !seen.has(String(r.seriesId)))].slice(0, HISTORY_MAX);
+        }
+      }
+      state.storageData = {
+        version: 1,
+        source: saved.source === 'hghub' ? 'hghub' : 'hongguo',
+        rate: RATES.includes(Number(saved.rate)) ? Number(saved.rate) : 1,
+        aiAutoPause: Boolean(saved.aiAutoPause),
+        history: diskHistory,
+      };
+      state.source = state.storageData.source;
+      state.rate = state.storageData.rate;
+      state.aiAutoPause = state.storageData.aiAutoPause;
     }
+    state.storageLoaded = true;
+    if (state.storagePendingDirty) {
+      await flushStorage();
+    }
+  }
+
+  async function boot() {
+    const appRes = await withTimeoutResult(sdk.device?.getAppearance?.(), 2500);
+    if (appRes.ok && appRes.value) {
+      if (appRes.value.theme) applyTheme(appRes.value.theme);
+      if (appRes.value.lang) applyLocale(appRes.value.lang);
+    }
+    await sdk.audio?.syncVolume?.().catch(() => {});
+    await loadStorageFromDisk();
     await loadFeed(false);
+    sdk.lifecycle?.notifyReady?.();
   }
 
   void boot();

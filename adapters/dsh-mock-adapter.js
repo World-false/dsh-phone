@@ -106,15 +106,18 @@ export function createDshMockAdapter({ sseBus } = {}) {
       return { filled: true, text: state.inputDraft };
     },
 
-    async registerQuickButton({ appId, id, label, icon } = {}) {
+    async registerQuickButton({ appId, id, label, icon, temporary = false, instanceToken = null } = {}) {
       if (!id || !label) {
         throw createBridgeError('INVALID_PARAMS', 'registerQuickButton 需要提供 id 和 label');
       }
+      const isTemporary = Boolean(temporary);
       const button = {
         appId: appId || 'unknown',
         id: String(id),
         label: String(label),
         icon: icon ? String(icon) : '',
+        temporary: isTemporary,
+        instanceToken: isTemporary && instanceToken ? String(instanceToken) : null,
       };
       const idx = state.quickButtons.findIndex(
         (item) => item.appId === button.appId && item.id === button.id
@@ -125,7 +128,35 @@ export function createDshMockAdapter({ sseBus } = {}) {
         state.quickButtons.push(button);
       }
       emitState({ eventType: 'registerQuickButton', appId: button.appId });
-      return { registered: true, button: { ...button } };
+      return { registered: true, temporary: isTemporary, button: { ...button } };
+    },
+
+    async unregisterQuickButtons(appId = null, id = null, { temporaryOnly = false, instanceToken = null } = {}) {
+      const before = state.quickButtons.length;
+      state.quickButtons = state.quickButtons.filter((b) => {
+        if (appId && b.appId !== appId) return true;
+        if (id && b.id !== String(id)) return true;
+        if (temporaryOnly && !b.temporary) return true;
+        if (instanceToken && b.instanceToken !== String(instanceToken)) return true;
+        return false;
+      });
+      if (state.quickButtons.length !== before) {
+        emitState({ eventType: 'unregisterQuickButton', appId: appId || null });
+      }
+      return { unregistered: true, remaining: state.quickButtons.length };
+    },
+
+    async unregisterTools(appId = null, name = null) {
+      const before = state.registeredTools.length;
+      state.registeredTools = state.registeredTools.filter((t) => {
+        if (appId && t.appId !== appId) return true;
+        if (name && t.name !== String(name)) return true;
+        return false;
+      });
+      if (state.registeredTools.length !== before) {
+        emitState({ eventType: 'unregisterTool', appId: appId || null });
+      }
+      return { unregistered: true, remaining: state.registeredTools.length };
     },
 
     async triggerQuickButton({ appId, actionId, id, payload } = {}) {
@@ -140,6 +171,8 @@ export function createDshMockAdapter({ sseBus } = {}) {
         appId: appId || matched?.appId || null,
         actionId: String(targetId),
         payload: payload ?? null,
+        temporary: Boolean(matched?.temporary),
+        instanceToken: matched?.instanceToken || null,
         ts: Date.now(),
       };
       if (sseBus) {
@@ -241,7 +274,8 @@ export function createDshMockAdapter({ sseBus } = {}) {
       return { registered: true, tool: { ...record } };
     },
 
-    async readChats(query = {}) {
+    async readChats(input = {}) {
+      const query = input?.query && typeof input.query === 'object' ? input.query : input;
       let list = state.chats;
       if (query?.role) {
         list = list.filter((item) => item.role === query.role);
@@ -259,7 +293,8 @@ export function createDshMockAdapter({ sseBus } = {}) {
       };
     },
 
-    async modifyChats(op = {}) {
+    async modifyChats(input = {}) {
+      const op = input?.op && typeof input.op === 'object' ? input.op : input;
       const action = op?.action || op?.type;
       if (!action) {
         throw createBridgeError('INVALID_PARAMS', 'modifyChats 需要提供 action');
@@ -297,7 +332,8 @@ export function createDshMockAdapter({ sseBus } = {}) {
       };
     },
 
-    async readMemory(query = {}) {
+    async readMemory(input = {}) {
+      const query = input?.query && typeof input.query === 'object' ? input.query : input;
       if (query?.section && Object.hasOwn(state.memory, query.section)) {
         return { [query.section]: structuredClone(state.memory[query.section]) };
       }

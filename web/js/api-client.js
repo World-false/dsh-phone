@@ -15,6 +15,7 @@ const KNOWN_SSE_EVENTS = [
   'dsh.state',
   'dsh.quickClick',
   'dsh.toast',
+  'backup.imported',
 ];
 
 function createApiError(message, code = 'INTERNAL_ERROR', status = 500, details = null) {
@@ -72,6 +73,9 @@ export function createApiClient(baseUrl = '') {
   async function requestJson(path, options = {}) {
     const url = `${base}${path}`;
     const headers = { ...(options.headers || {}) };
+    if (options.grantToken) {
+      headers['x-dsh-perm-grant'] = options.grantToken;
+    }
     let body = options.body;
 
     if (body !== undefined && body !== null && !(body instanceof ArrayBuffer) && !ArrayBuffer.isView(body) && typeof body !== 'string') {
@@ -133,6 +137,12 @@ export function createApiClient(baseUrl = '') {
     listApps() {
       return requestJson('/api/apps');
     },
+    listBundledApps() {
+      return requestJson('/api/apps/bundled');
+    },
+    upgradeBundledApp(appId) {
+      return requestJson(`/api/apps/bundled/${encodeURIComponent(appId)}/upgrade`, { method: 'POST', body: {} });
+    },
     getApp(appId) {
       return requestJson(`/api/apps/${encodeURIComponent(appId)}`);
     },
@@ -179,6 +189,21 @@ export function createApiClient(baseUrl = '') {
       return requestJson(`/api/apps/${encodeURIComponent(appId)}/permissions/check-or-prompt`, {
         method: 'POST',
         body: payload,
+      });
+    },
+    cleanupTempQuickButtons(appId = null, { instanceToken = null } = {}) {
+      if (appId) {
+        const suffix = instanceToken ? `?instanceToken=${encodeURIComponent(instanceToken)}` : '';
+        return requestJson(`/api/apps/${encodeURIComponent(appId)}/dsh/quick-buttons${suffix}`, {
+          method: 'DELETE',
+        });
+      }
+      return requestJson('/api/dsh/quick-buttons/temporary', { method: 'DELETE' });
+    },
+    clearAppOneTimeGrants(appId, permissionId = null) {
+      const suffix = permissionId ? `?permissionId=${encodeURIComponent(permissionId)}` : '';
+      return requestJson(`/api/apps/${encodeURIComponent(appId)}/permissions/grants${suffix}`, {
+        method: 'DELETE',
       });
     },
 
@@ -238,19 +263,21 @@ export function createApiClient(baseUrl = '') {
     },
 
     // 5. 单文件与剪贴板中转
-    pickBridgeFile(appId, payload) {
+    pickBridgeFile(appId, payload, options = {}) {
       return requestJson(`/api/apps/${encodeURIComponent(appId)}/bridge/file-pick`, {
         method: 'POST',
         body: payload,
+        grantToken: options?.grantToken,
       });
     },
     getBridgePickedFileUrl(appId, handle) {
       return `${base}/api/apps/${encodeURIComponent(appId)}/bridge/file-pick/${encodeURIComponent(handle)}`;
     },
-    createBridgeSaveToken(appId, payload) {
+    createBridgeSaveToken(appId, payload, options = {}) {
       return requestJson(`/api/apps/${encodeURIComponent(appId)}/bridge/file-save`, {
         method: 'POST',
         body: payload,
+        grantToken: options?.grantToken,
       });
     },
     getBridgeSaveDownloadUrl(appId, token) {
@@ -284,10 +311,11 @@ export function createApiClient(baseUrl = '') {
     },
 
     // 7. DSH 统一桥接
-    callDshAction(appId, action, payload = {}) {
+    callDshAction(appId, action, payload = {}, grantToken = null) {
       return requestJson(`/api/apps/${encodeURIComponent(appId)}/dsh/${encodeURIComponent(action)}`, {
         method: 'POST',
         body: payload,
+        grantToken,
       });
     },
 
@@ -308,6 +336,12 @@ export function createApiClient(baseUrl = '') {
       return requestJson(`/api/apps/${encodeURIComponent(appId)}/heartbeat`, {
         method: 'POST',
         body: { ts },
+      });
+    },
+    untrackHeartbeat(appId) {
+      return requestJson(`/api/apps/${encodeURIComponent(appId)}/heartbeat/untrack`, {
+        method: 'POST',
+        body: {},
       });
     },
     killApp(appId) {

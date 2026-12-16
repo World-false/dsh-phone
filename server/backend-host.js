@@ -117,6 +117,8 @@ export function createBackendHost({
   dataDir,
   appManager,
   permissionEngine,
+  storageManager,
+  configStore,
   sseBus,
   hostUrl = '',
   getHostUrl,
@@ -124,10 +126,32 @@ export function createBackendHost({
 } = {}) {
   const processes = new Map();
   const startingPromises = new Map();
+  const abortedStarts = new Set();
 
-  function ensureStarted(appId) {
+  function refreshIdleTimer(entry) {
+    if (!entry) return;
+    entry.lastActivityAt = Date.now();
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    if (entry.idleTimeoutMs > 0 && !entry.stopping) {
+      entry.idleTimer = setTimeout(() => {
+        const current = processes.get(entry.appId);
+        if (current === entry && !entry.stopping) {
+          stopOrKill(entry.appId, false, 'idle_timeout').catch(() => {});
+        }
+      }, entry.idleTimeoutMs);
+      if (typeof entry.idleTimer.unref === 'function') {
+        entry.idleTimer.unref();
+      }
+    }
+  }
+
+  function ensureStarted(appId, options = {}) {
     const existing = processes.get(appId);
     if (existing && existing.child.exitCode === null) {
+      refreshIdleTimer(existing);
       return Promise.resolve({
         appId,
         running: true,
@@ -139,7 +163,8 @@ export function createBackendHost({
     if (startingPromises.has(appId)) {
       return startingPromises.get(appId);
     }
-    const p = start(appId).finally(() => {
+    abortedStarts.delete(appId);
+    const p = start(appId, options).finally(() => {
       if (startingPromises.get(appId) === p) {
         startingPromises.delete(appId);
       }
@@ -173,8 +198,11 @@ export function createBackendHost({
     }));
   }
 
-  async function requireBackendPermission(appId, manifest) {
-    const perm = await permissionEngine.checkPermission(appId, manifest, 'system.localBackend');
+  async function requireBackendPermission(appId, manifest, grantToken = null) {
+    const perm = await permissionEngine.checkPermission(appId, manifest, 'system.localBackend', {
+      grantToken,
+      consumeGrant: true,
+    });
     if (!perm?.allowed) {
       throw createBackendError(
         perm?.code || 'PERMISSION_DENIED',
@@ -185,7 +213,7 @@ export function createBackendHost({
     }
   }
 
-  async function start(appId) {
+  async function start(appId, { grantToken = null } = {}) {
     const app = await appManager.getApp(appId);
     if (!app) {
       throw createBackendError('APP_NOT_FOUND', `应用不存在: ${appId}`, 404);
@@ -194,10 +222,11 @@ export function createBackendHost({
       throw createBackendError('INVALID_PARAMS', `应用 ${appId} 未声明启用本地后台`, 400);
     }
 
-    await requireBackendPermission(appId, app.manifest);
+    await requireBackendPermission(appId, app.manifest, grantToken);
 
     const existing = processes.get(appId);
     if (existing && existing.child.exitCode === null) {
+      refreshIdleTimer(existing);
       return {
         appId,
         running: true,
@@ -215,10 +244,23 @@ export function createBackendHost({
     }
 
     const healthPath = String(app.manifest.backend.healthPath || '/health');
+    const idleTimeoutMs =
+      typeof app.manifest.backend.idleTimeoutMs === 'number' && app.manifest.backend.idleTimeoutMs > 0
+        ? Math.round(app.manifest.backend.idleTimeoutMs)
+        : 0;
     const backendDataDir = path.join(dataDir, 'storage', appId, 'backend');
+    const backendCacheDir = path.join(dataDir, 'cache', appId);
+    const cacheLimitBytes = storageManager?.getCacheLimitBytes
+      ? storageManager.getCacheLimitBytes(appId, configStore)
+      : 512 * 1024 * 1024;
     ensureDir(backendDataDir);
+    ensureDir(backendCacheDir);
 
     const port = await allocateFreePort('127.0.0.1');
+    if (abortedStarts.has(appId)) {
+      abortedStarts.delete(appId);
+      throw createBackendError('BACKEND_UNAVAILABLE', `应用 ${appId} 后台启动已取消`, 503);
+    }
     const token = crypto.randomBytes(32).toString('hex');
 
     const resolvedHostUrl = typeof getHostUrl === 'function' ? getHostUrl() : hostUrl;
@@ -231,6 +273,8 @@ export function createBackendHost({
         DSH_PHONE_PORT: String(port),
         DSH_PHONE_IPC_TOKEN: token,
         DSH_PHONE_DATA_DIR: backendDataDir,
+        DSH_PHONE_CACHE_DIR: backendCacheDir,
+        DSH_PHONE_CACHE_LIMIT_BYTES: cacheLimitBytes ? String(cacheLimitBytes) : '',
         DSH_PHONE_HOST_URL: resolvedHostUrl || '',
         DSH_PHONE_BACKEND_SDK: BACKEND_SDK_PATH,
       },
@@ -246,6 +290,7 @@ export function createBackendHost({
     child.stdout?.on('data', appendLog);
     child.stderr?.on('data', appendLog);
 
+    let spawnErr = null;
     const entry = {
       appId,
       child,
@@ -253,19 +298,34 @@ export function createBackendHost({
       port,
       token,
       healthPath,
+      idleTimeoutMs,
+      lastActivityAt: Date.now(),
+      idleTimer: null,
       startedAt: new Date().toISOString(),
       stopping: false,
       exitPromise: new Promise((resolve) => {
         child.once('exit', (code, signal) => {
           resolve({ code, signal });
         });
+        child.once('error', (err) => {
+          spawnErr = err;
+          resolve({ code: -1, signal: null, error: err });
+        });
       }),
     };
+    child.on('error', (err) => {
+      spawnErr = err;
+      appendLog(err?.message || String(err));
+    });
     processes.set(appId, entry);
 
     child.once('exit', (code, signal) => {
       const current = processes.get(appId);
       if (current === entry) {
+        if (entry.idleTimer) {
+          clearTimeout(entry.idleTimer);
+          entry.idleTimer = null;
+        }
         processes.delete(appId);
         if (!entry.stopping) {
           sseBus?.emit('backend.status', {
@@ -279,6 +339,7 @@ export function createBackendHost({
     });
 
     try {
+      if (spawnErr) throw spawnErr;
       await waitForHealth({
         port,
         healthPath,
@@ -289,11 +350,13 @@ export function createBackendHost({
       });
     } catch (err) {
       entry.stopping = true;
+      if (entry.idleTimer) clearTimeout(entry.idleTimer);
       forceKillProcessTree(entry.pid, child);
       processes.delete(appId);
       throw err;
     }
 
+    refreshIdleTimer(entry);
     sseBus?.emit('backend.status', {
       appId,
       status: 'running',
@@ -310,13 +373,20 @@ export function createBackendHost({
     };
   }
 
-  async function stopOrKill(appId, force = false) {
+  async function stopOrKill(appId, force = false, reason = 'manual') {
+    if (startingPromises.has(appId)) {
+      abortedStarts.add(appId);
+    }
     const entry = processes.get(appId);
     if (!entry) {
       return { appId, stopped: true, wasRunning: false, pid: null };
     }
 
     entry.stopping = true;
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
     const { child, pid, exitPromise } = entry;
 
     if (child.exitCode === null && child.signalCode === null) {
@@ -343,13 +413,14 @@ export function createBackendHost({
     }
 
     processes.delete(appId);
-    sseBus?.emit('backend.status', { appId, status: 'stopped', pid });
+    sseBus?.emit('backend.status', { appId, status: 'stopped', pid, reason });
 
     return {
       appId,
       stopped: true,
       wasRunning: true,
       pid,
+      reason,
     };
   }
 
@@ -366,30 +437,41 @@ export function createBackendHost({
     await Promise.all(ids.map((id) => stopOrKill(id, true)));
   }
 
-  async function proxyRequest(appId, subPath, req, res, urlObj) {
+  async function proxyRequest(appId, subPath, req, res, urlObj, { grantToken = null } = {}) {
     const app = await appManager.getApp(appId);
     if (!app) {
       throw createBackendError('APP_NOT_FOUND', `应用不存在: ${appId}`, 404);
     }
-    await requireBackendPermission(appId, app.manifest);
+    await requireBackendPermission(appId, app.manifest, grantToken);
 
     let entry = processes.get(appId);
     if ((!entry || entry.child.exitCode !== null) && app.manifest?.backend?.enabled) {
-      await ensureStarted(appId);
+      await ensureStarted(appId, { grantToken });
       entry = processes.get(appId);
     }
     if (!entry || entry.child.exitCode !== null) {
       throw createBackendError('BACKEND_UNAVAILABLE', `应用 ${appId} 本地后台尚未启动`, 503);
     }
 
+    refreshIdleTimer(entry);
+
     const targetPath = `/${String(subPath || '').replace(/^\/+/, '')}${urlObj?.search || ''}`;
     const headers = { ...req.headers };
     delete headers.host;
     delete headers.connection;
+    delete headers['x-dsh-perm-grant'];
     headers['x-dsh-ipc-token'] = entry.token;
     headers['x-dsh-app-id'] = appId;
 
     await new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        if (err) reject(err);
+        else resolve();
+      };
+
       const upstreamReq = http.request(
         {
           hostname: '127.0.0.1',
@@ -403,13 +485,32 @@ export function createBackendHost({
             res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
           }
           upstreamRes.pipe(res);
-          upstreamRes.on('end', resolve);
-          upstreamRes.on('error', reject);
+          upstreamRes.on('end', () => done());
+          upstreamRes.on('error', (err) => {
+            if (res.headersSent) {
+              res.destroy();
+              done();
+            } else {
+              done(err);
+            }
+          });
         }
       );
 
+      const onClientClose = () => {
+        upstreamReq.destroy();
+        done();
+      };
+      req.once('aborted', onClientClose);
+      res.once('close', onClientClose);
+
       upstreamReq.on('error', (err) => {
-        reject(createBackendError('BACKEND_UNAVAILABLE', `代理请求本地后台失败: ${err.message}`, 503));
+        if (res.headersSent) {
+          res.destroy();
+          done();
+        } else {
+          done(createBackendError('BACKEND_UNAVAILABLE', `代理请求本地后台失败: ${err.message}`, 503));
+        }
       });
 
       req.pipe(upstreamReq);

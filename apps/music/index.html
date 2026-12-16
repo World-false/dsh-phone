@@ -3,27 +3,31 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
   <title>音乐</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <div id="app" class="mu-shell">
+  <div id="app" class="mu-shell" data-view="player">
+    <div class="mu-aura-layer" aria-hidden="true">
+      <img id="aura-img" class="mu-aura-img hidden" alt="" />
+    </div>
+
     <header class="mu-topbar">
       <div class="mu-brand">
-        <span class="mu-logo" aria-hidden="true">🎵</span>
-        <div class="mu-brand-text">
-          <h1>音乐</h1>
-          <span id="bg-badge" class="mu-pill">前台播放</span>
-        </div>
-      </div>
-      <div class="mu-top-actions">
-        <div class="mu-mode-group" aria-label="窗口形态">
-          <button type="button" class="mu-chip-btn" data-win-mode="mini">小屏</button>
-          <button type="button" class="mu-chip-btn" data-win-mode="large">大屏</button>
-          <button type="button" class="mu-chip-btn" data-win-mode="tablet">平板</button>
-        </div>
-        <button id="btn-bg-keepalive" class="mu-toggle-btn" type="button" title="切回桌面保持播放">
+        <span id="bg-badge" class="mu-pill">前台播放</span>
+        <button id="btn-bg-keepalive" class="mu-toggle-btn" type="button" title="允许切回桌面后继续在后台播放">
           后台保活：关
+        </button>
+      </div>
+      <div class="mu-top-right">
+        <div class="mu-view-tabs" role="tablist" aria-label="页面切换">
+          <button type="button" class="mu-view-tab is-active" data-view-tab="player">播放</button>
+          <button type="button" class="mu-view-tab" data-view-tab="library">曲库</button>
+          <button type="button" class="mu-view-tab" data-view-tab="lyrics">歌词</button>
+        </div>
+        <button id="btn-probe" class="mu-icon-btn mu-icon-sm" type="button" title="音轨详细信息" aria-label="查看音轨详细信息">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><circle cx="12" cy="7.8" r=".8" fill="currentColor" stroke="none"/></svg>
         </button>
       </div>
     </header>
@@ -31,38 +35,40 @@
     <div id="degrade-banner" class="mu-banner hidden">
       <span id="degrade-banner-text"></span>
       <div class="mu-banner-actions">
-        <button id="btn-auth-backend" class="mu-action-btn is-primary hidden" type="button">授权曲库</button>
-        <button id="btn-close-banner" class="mu-banner-close" type="button" aria-label="关闭提示">✕</button>
+        <button id="btn-auth-backend" class="mu-action-btn is-primary hidden" type="button">授权</button>
+        <button id="btn-close-banner" class="mu-banner-close" type="button" aria-label="关闭提示">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
       </div>
     </div>
 
     <main class="mu-layout">
+      <!-- 播放主舞台 -->
       <section class="mu-player-card" aria-label="正在播放">
         <div class="mu-cover-wrap">
           <div id="disc-art" class="mu-disc">
             <img id="cover-img" class="mu-cover-img hidden" alt="专辑封面" />
-            <div id="disc-inner" class="mu-disc-inner">🎶</div>
-          </div>
-          <div class="mu-bars" id="eq-bars" aria-hidden="true">
-            <span></span><span></span><span></span><span></span><span></span>
+            <div id="disc-inner" class="mu-disc-inner">
+              <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9.5"/>
+                <circle cx="12" cy="12" r="3"/>
+                <path d="M7.5 12a4.5 4.5 0 0 1 4.5-4.5"/>
+              </svg>
+            </div>
           </div>
         </div>
 
         <div class="mu-track-meta">
-          <h2 id="track-title" class="mu-track-title">未选择曲目</h2>
-          <p id="track-subtitle" class="mu-track-sub">搜歌、随便听听，或选择本地音频播放</p>
+          <h2 id="track-title" class="mu-track-title">晨曦微风</h2>
+          <p id="track-subtitle" class="mu-track-sub">本地内置音频 · WAV</p>
         </div>
 
+        <button id="lyric-peek" class="mu-lyric-peek" type="button" title="点击查看完整歌词">
+          <span id="lyric-peek-text">暂无滚动歌词</span>
+        </button>
+
         <div class="mu-progress-area">
-          <input
-            id="seek-bar"
-            class="mu-seek-bar"
-            type="range"
-            min="0"
-            max="1000"
-            value="0"
-            aria-label="播放进度"
-          />
+          <input id="seek-bar" class="mu-seek-bar" type="range" min="0" max="1000" value="0" aria-label="播放进度" />
           <div class="mu-time-row">
             <span id="time-current">00:00</span>
             <span id="time-total">00:00</span>
@@ -70,80 +76,84 @@
         </div>
 
         <div class="mu-controls">
-          <button id="btn-loop" class="mu-icon-btn" type="button" title="单曲循环">🔁</button>
-          <button id="btn-prev" class="mu-icon-btn" type="button" title="上一首">⏮</button>
-          <button id="btn-play" class="mu-play-btn" type="button" title="播放或暂停">▶</button>
-          <button id="btn-next" class="mu-icon-btn" type="button" title="下一首">⏭</button>
-          <button id="btn-fav" class="mu-icon-btn" type="button" title="收藏到我的歌单">♡</button>
-          <button id="btn-probe" class="mu-icon-btn" type="button" title="查看本地音轨信息">🔍</button>
-        </div>
-
-        <div id="lyrics-card" class="mu-lyrics-card hidden" aria-label="同步歌词">
-          <div class="mu-lyrics-head">
-            <span>歌词</span>
-            <span id="lyric-source" class="mu-count"></span>
-          </div>
-          <div id="lyrics-scroll" class="mu-lyrics-scroll"></div>
-        </div>
-
-        <div class="mu-volume-card">
-          <div class="mu-volume-head">
-            <span>手机两级音量联动</span>
-            <strong id="volume-effective">100%</strong>
-          </div>
-          <div id="volume-detail" class="mu-volume-detail">
-            总音量 100% × 应用音量 100%（由小手机音量面板实时控制）
-          </div>
+          <button id="btn-loop" class="mu-icon-btn" type="button" title="单曲循环" aria-label="单曲循环">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+          </button>
+          <button id="btn-prev" class="mu-icon-btn" type="button" title="上一首" aria-label="上一首">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M6 5v14M18 6l-9 6 9 6V6z"/></svg>
+          </button>
+          <button id="btn-play" class="mu-play-btn" type="button" title="播放或暂停" aria-label="播放或暂停"></button>
+          <button id="btn-next" class="mu-icon-btn" type="button" title="下一首" aria-label="下一首">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M18 5v14M6 6l9 6-9 6V6z"/></svg>
+          </button>
+          <button id="btn-fav" class="mu-icon-btn" type="button" title="收藏歌曲" aria-label="收藏歌曲"></button>
         </div>
 
         <div id="incoming-memo" class="mu-memo-box hidden">
           <div class="mu-memo-head">
             <strong id="incoming-memo-title">跨应用来信</strong>
-            <button id="btn-clear-memo" class="mu-banner-close" type="button">✕</button>
+            <button id="btn-clear-memo" class="mu-banner-close" type="button" aria-label="关闭">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+            </button>
           </div>
           <p id="incoming-memo-body" class="mu-memo-body"></p>
         </div>
       </section>
 
-      <section class="mu-side-panel" aria-label="在线搜歌与播放列表">
+      <!-- 曲库与搜索面板 -->
+      <section class="mu-side-panel" aria-label="曲库与搜索">
         <form id="search-form" class="mu-search-form">
-          <input
-            id="search-input"
-            class="mu-input"
-            type="search"
-            placeholder="搜歌名或歌手，回车搜索..."
-            autocomplete="off"
-          />
+          <input id="search-input" class="mu-input" type="search" placeholder="搜歌名或歌手..." autocomplete="off" />
           <button class="mu-action-btn is-primary" type="submit">搜歌</button>
         </form>
 
         <div class="mu-toolbar">
-          <button id="btn-hot-chart" class="mu-action-btn is-primary" type="button">
-            🎲 随便听听
-          </button>
-          <button id="btn-tab-favs" class="mu-action-btn" type="button">
-            ★ 我的收藏
-          </button>
-          <button id="btn-pick-audio" class="mu-action-btn" type="button">
-            📂 本地音频
-          </button>
+          <button id="btn-tab-local" class="mu-action-btn is-active" type="button">本地曲库</button>
+          <button id="btn-tab-favs" class="mu-action-btn" type="button">我的收藏</button>
+          <button id="btn-hot-chart" class="mu-action-btn" type="button">热门榜单</button>
+          <button id="btn-pick-audio" class="mu-action-btn" type="button">+ 本地音频</button>
         </div>
 
         <div id="probe-card" class="mu-probe-card hidden">
           <div class="mu-probe-head">
             <strong>音轨详细信息</strong>
-            <button id="btn-close-probe" class="mu-banner-close" type="button">✕</button>
+            <button id="btn-close-probe" class="mu-banner-close" type="button" aria-label="关闭">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+            </button>
           </div>
           <pre id="probe-output" class="mu-probe-pre"></pre>
         </div>
 
         <div class="mu-list-header">
-          <span id="list-title">播放列表</span>
+          <span id="list-title">本地曲库</span>
           <span id="playlist-count" class="mu-count">0 首</span>
         </div>
         <ul id="playlist" class="mu-playlist"></ul>
       </section>
+
+      <!-- 独立歌词面板（小屏切换，宽屏显示） -->
+      <section id="lyrics-card" class="mu-lyrics-card" aria-label="同步歌词">
+        <div class="mu-lyrics-head">
+          <span>歌词</span>
+          <span id="lyric-source" class="mu-count"></span>
+        </div>
+        <div id="lyrics-scroll" class="mu-lyrics-scroll">
+          <p class="mu-lyric-empty">选择曲目开始播放以查看同步歌词</p>
+        </div>
+      </section>
     </main>
+
+    <div id="fav-modal-backdrop" class="mu-modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="mu-modal">
+        <h3>收藏本地音频</h3>
+        <p id="fav-modal-desc" class="mu-modal-desc"></p>
+        <div class="mu-modal-stack">
+          <button id="btn-fav-save-copy" class="mu-action-btn is-primary" type="button">保存副本到音乐空间（重启可播）</button>
+          <button id="btn-fav-session-only" class="mu-action-btn" type="button">仅本次收藏（不占空间，重启需重选）</button>
+          <button id="btn-fav-cancel" class="mu-action-btn" type="button">取消</button>
+        </div>
+      </div>
+    </div>
 
     <audio id="audio-player" preload="metadata"></audio>
     <div id="toast-host" class="mu-toast-host" aria-live="polite"></div>

@@ -346,3 +346,103 @@ test('Phase 1 HTTP + SSE 端到端网关验证：字典、ZIP 安装、热开关
   assert.equal(afterDelRes.status, 404);
   sse.close();
 });
+
+test('升级预览保留旧权限与 promptAfterDeny + 单应用音量持久化重启后不丢失', async (t) => {
+  const { root, dataDir, configStore, storageManager, permissionEngine, appManager } = createKernel(t);
+
+  const v1Dir = writeTempAppDir(path.join(root, 'upg-v1'), {
+    'manifest.json': JSON.stringify({
+      id: 'upg-demo',
+      name: '升级测试',
+      version: '1.0.0',
+      entry: 'index.html',
+      permissions: {
+        required: [{ id: 'ui.window', reason: '界面' }],
+        optional: [{ id: 'dsh.fillInput', reason: '填入草稿' }],
+      },
+    }),
+    'index.html': '<p>v1</p>',
+  });
+  await appManager.installApp({ sourcePath: v1Dir });
+  permissionEngine.updateAppPermissions('upg-demo', appManager.getApp('upg-demo').manifest, {
+    permissions: { 'dsh.fillInput': 'allow' },
+    promptAfterDeny: false,
+  });
+
+  // Volume persists across storageManager reload
+  storageManager.setAppVolume('upg-demo', { volume: 0.35, muted: true });
+  const reloadedStorage = createStorageManager({ dataDir });
+  assert.deepEqual(reloadedStorage.getAppVolume('upg-demo'), { volume: 0.35, muted: true });
+
+  // Inspect v2 inherits dsh.fillInput=allow and promptAfterDeny=false
+  const v2Dir = writeTempAppDir(path.join(root, 'upg-v2'), {
+    'manifest.json': JSON.stringify({
+      id: 'upg-demo',
+      name: '升级测试',
+      version: '2.0.0',
+      entry: 'index.html',
+      permissions: {
+        required: [{ id: 'ui.window', reason: '界面' }],
+        optional: [
+          { id: 'dsh.fillInput', reason: '填入草稿' },
+          { id: 'clipboard.write', reason: '新权限' },
+        ],
+      },
+    }),
+    'index.html': '<p>v2</p>',
+  });
+  const preview = await appManager.inspectPackage({ sourcePath: v2Dir });
+  assert.equal(preview.isUpgrade, true);
+  assert.equal(preview.existingPromptAfterDeny, false);
+  const fillItem = preview.preview.permissions.find((p) => p.id === 'dsh.fillInput');
+  assert.equal(fillItem.inherited, true);
+  assert.equal(fillItem.defaultState, 'allow');
+  const clipItem = preview.preview.permissions.find((p) => p.id === 'clipboard.write');
+  assert.equal(clipItem.inherited, false);
+});
+
+test('存储文件损坏或根节点结构异常时必须显式返回 STORAGE_CORRUPTED，不得静默当空或覆盖原文件', async (t) => {
+  const env = await createTempEnv();
+  t.after(() => env.cleanup());
+
+  const appSource = writeTempAppDir(path.join(env.tempDir, 'corrupt-kv-app'), {
+    'manifest.json': JSON.stringify({
+      id: 'corrupt-demo',
+      name: '损坏存储校验',
+      version: '1.0.0',
+      entry: 'index.html',
+      permissions: {
+        required: [
+          { id: 'ui.window', reason: '界面' },
+          { id: 'storage.private', reason: '保存私有数据' },
+        ],
+      },
+    }),
+    'index.html': '<p>ok</p>',
+  });
+  await fetch(`${env.url}/api/apps/install`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sourcePath: appSource }),
+  });
+
+  const kvDir = path.join(env.dataDir, 'storage', 'corrupt-demo');
+  fs.mkdirSync(kvDir, { recursive: true });
+  const kvFile = path.join(kvDir, 'kv.json');
+
+  // 1) 损坏的非 JSON 内容
+  fs.writeFileSync(kvFile, '{broken_json: [', 'utf8');
+  const brokenRes = await fetch(`${env.url}/api/apps/corrupt-demo/storage/notes_v1`);
+  assert.equal(brokenRes.status, 500);
+  const brokenJson = await brokenRes.json();
+  assert.equal(brokenJson.error.code, 'STORAGE_CORRUPTED');
+  assert.equal(fs.readFileSync(kvFile, 'utf8'), '{broken_json: [');
+
+  // 2) 非对象根节点（例如数组 []）同样报 STORAGE_CORRUPTED，不改写磁盘文件
+  fs.writeFileSync(kvFile, '[{"legacy":true}]', 'utf8');
+  const arrRes = await fetch(`${env.url}/api/apps/corrupt-demo/storage/notes_v1`);
+  assert.equal(arrRes.status, 500);
+  const arrJson = await arrRes.json();
+  assert.equal(arrJson.error.code, 'STORAGE_CORRUPTED');
+  assert.equal(fs.readFileSync(kvFile, 'utf8'), '[{"legacy":true}]');
+});

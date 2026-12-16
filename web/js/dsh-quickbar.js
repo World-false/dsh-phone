@@ -37,7 +37,7 @@ export function createDshQuickbar({
     if (collapsed) {
       containerEl.innerHTML = `
         <div style="display:flex;flex-direction:column;align-items:center;padding:10px 4px;gap:12px;">
-          <button type="button" class="btn-secondary btn-sm" data-act="toggle" title="展开 DSH 模拟台">◀</button>
+          <button type="button" class="btn-secondary btn-sm" data-act="toggle" title="展开 DSH 模拟台">展开</button>
           <span style="writing-mode:vertical-rl;font-size:12px;color:var(--text-secondary);">DSH 模拟宿主台</span>
         </div>
       `;
@@ -61,6 +61,9 @@ export function createDshQuickbar({
       quotaUsed: { calls: 0, estimatedTokens: 0 },
     };
 
+    const calls = Number(state.quotaUsed?.calls || 0);
+    const estTokens = Number(state.quotaUsed?.estimatedTokens || 0);
+
     containerEl.innerHTML = `
       <div class="dsh-panel-header">
         <div style="display:flex;align-items:center;gap:8px;">
@@ -70,7 +73,7 @@ export function createDshQuickbar({
             <span>${state.busy ? '助手忙碌' : '助手空闲'}</span>
           </span>
         </div>
-        <button type="button" class="btn-secondary btn-sm" data-act="toggle">收起 ▶</button>
+        <button type="button" class="btn-secondary btn-sm" data-act="toggle">收起</button>
       </div>
       <div class="dsh-panel-body">
         <div class="dsh-card">
@@ -85,7 +88,7 @@ export function createDshQuickbar({
         <div class="dsh-card">
           <div class="dsh-card-title">
             <span>DSH 固定快捷按钮区</span>
-            <span style="font-weight:400;color:var(--text-muted);">${state.quickButtons.length} 个按钮</span>
+            <span style="font-weight:400;color:var(--text-muted);">${(state.quickButtons || []).length} 个按钮</span>
           </div>
           <div class="dsh-quick-buttons" data-area="quick-buttons"></div>
         </div>
@@ -104,13 +107,13 @@ export function createDshQuickbar({
         <div class="dsh-card">
           <div class="dsh-card-title">
             <span>大模型额度统计</span>
-            <span class="tag-badge is-amber">调用 ${state.quotaUsed?.calls || 0} 次 · ~${state.quotaUsed?.estimatedTokens || 0} tokens</span>
+            <span class="tag-badge is-amber">调用 ${calls} 次 · ~${estTokens} tokens</span>
           </div>
           <div class="dsh-tabs">
-            <button type="button" class="category-chip ${activeTab === 'logs' ? 'is-active' : ''}" data-tab="logs">调用日志 (${state.llmLogs?.length || 0})</button>
-            <button type="button" class="category-chip ${activeTab === 'chats' ? 'is-active' : ''}" data-tab="chats">模拟对话 (${state.chats?.length || 0})</button>
-            <button type="button" class="category-chip ${activeTab === 'memory' ? 'is-active' : ''}" data-tab="memory">设定记忆</button>
-            <button type="button" class="category-chip ${activeTab === 'config' ? 'is-active' : ''}" data-tab="config">全局配置</button>
+            <button type="button" class="category-chip ${activeTab === 'logs' ? 'is-active' : ''}" data-tab="logs">日志 (${(state.llmLogs || []).length})</button>
+            <button type="button" class="category-chip ${activeTab === 'chats' ? 'is-active' : ''}" data-tab="chats">对话 (${(state.chats || []).length})</button>
+            <button type="button" class="category-chip ${activeTab === 'memory' ? 'is-active' : ''}" data-tab="memory">记忆</button>
+            <button type="button" class="category-chip ${activeTab === 'config' ? 'is-active' : ''}" data-tab="config">配置</button>
           </div>
           <div data-area="tab-content"></div>
         </div>
@@ -132,7 +135,10 @@ export function createDshQuickbar({
 
     const quickArea = containerEl.querySelector('[data-area="quick-buttons"]');
     if (!state.quickButtons || state.quickButtons.length === 0) {
-      quickArea.innerHTML = '<span style="font-size:12px;color:var(--text-muted);">暂无应用挂载快捷按钮</span>';
+      const empty = document.createElement('span');
+      empty.style.cssText = 'font-size:12px;color:var(--text-muted);';
+      empty.textContent = '暂无应用挂载快捷按钮';
+      quickArea.appendChild(empty);
     } else {
       for (const btn of state.quickButtons) {
         const el = document.createElement('button');
@@ -209,7 +215,7 @@ export function createDshQuickbar({
                   .map(
                     (l) => `
                   <div class="dsh-log-item">
-                    <div><strong>${l.type}</strong> · 应用: ${l.appId || '未知'} · ~${l.estimatedTokens} tokens</div>
+                    <div><strong>${escapeHtml(String(l.type || ''))}</strong> · 应用: ${escapeHtml(String(l.appId || '未知'))} · ~${Number(l.estimatedTokens) || 0} tokens</div>
                     <div style="color:var(--text-secondary);">输入: ${escapeHtml(String(l.input || '').slice(0, 80))}</div>
                     <div style="color:var(--text-muted);">输出: ${escapeHtml(String(l.output || '').slice(0, 80))}</div>
                   </div>`
@@ -266,8 +272,11 @@ export function createDshQuickbar({
       return;
     }
 
-    // config tab
     const cfg = state.globalConfig || {};
+    const toolsText = (state.registeredTools || []).length === 0
+      ? '暂无'
+      : state.registeredTools.map((t) => `${escapeHtml(String(t.name || ''))} (${escapeHtml(String(t.appId || ''))})`).join('、');
+
     el.innerHTML = `
       <div class="shell-field">
         <label>模拟模型名称</label>
@@ -275,13 +284,7 @@ export function createDshQuickbar({
       </div>
       <div class="shell-field" style="margin-top:6px;">
         <label>已注册工具 (${(state.registeredTools || []).length})</label>
-        <div style="font-size:11px;color:var(--text-secondary);">
-          ${
-            (state.registeredTools || []).length === 0
-              ? '暂无'
-              : state.registeredTools.map((t) => `${t.name} (${t.appId})`).join('、')
-          }
-        </div>
+        <div style="font-size:11px;color:var(--text-secondary);">${toolsText}</div>
       </div>
       <div style="display:flex;justify-content:flex-end;margin-top:8px;">
         <button type="button" class="btn-secondary btn-sm" data-act="save-cfg">保存配置</button>

@@ -5,6 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createTempEnv } from '../helpers/test-env.js';
+import { createBackupManager } from '../../server/backup-manager.js';
+import { createConfigStore } from '../../server/config-store.js';
+import { createStorageManager } from '../../server/storage-manager.js';
+import { createPermissionEngine } from '../../server/permission-engine.js';
+import { createAppManager } from '../../server/app-manager.js';
+import { createZipBuffer } from '../../server/utils/zip.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '../..');
@@ -213,17 +219,18 @@ test('老插件数据迁移助手：严格只读扫描、不改动或删除原�
   assert.equal(fs.readFileSync(playlistFile, 'utf8'), playlistText);
   assert.equal(fs.readFileSync(hongguoFile, 'utf8'), hongguoText);
 
-  // 验证目标应用私有 KV 与文件已落盘
-  const nbNotes = await (await fetch(`${env.url}/api/apps/note-book/storage/notes`)).json();
-  assert.equal(nbNotes.value[0].id, 'old-1');
+  // 验证目标应用私有 KV 已按实际读取键写入（notes_v1 / music_prefs_v2 / hongguo_state_v1）
+  const nbNotes = await (await fetch(`${env.url}/api/apps/note-book/storage/notes_v1`)).json();
+  assert.equal(nbNotes.value.initialized, true);
+  assert.equal(nbNotes.value.notes[0].id, 'old-1');
   const nbFile = await fetch(`${env.url}/api/apps/note-book/files/migrated/my-notes.json`);
   assert.equal(await nbFile.text(), notesText);
 
-  const musicPlaylist = await (await fetch(`${env.url}/api/apps/music/storage/playlist`)).json();
-  assert.equal(musicPlaylist.value[0].id, 't1');
+  const musicPrefs = await (await fetch(`${env.url}/api/apps/music/storage/music_prefs_v2`)).json();
+  assert.equal(musicPrefs.value.favorites[0].id, 't1');
 
-  const hgHistory = await (await fetch(`${env.url}/api/apps/hongguo/storage/history`)).json();
-  assert.equal(hgHistory.value[0].dramaId, 'drama-time-loop');
+  const hgState = await (await fetch(`${env.url}/api/apps/hongguo/storage/hongguo_state_v1`)).json();
+  assert.equal(hgState.value.history.hongguo[0].seriesId, 'drama-time-loop');
 
   // 3. 再次执行相同迁移 -> 幂等跳过（不会重复写入）
   const runAgainRes = await fetch(`${env.url}/api/migrate/run`, {
@@ -235,6 +242,543 @@ test('老插件数据迁移助手：严格只读扫描、不改动或删除原�
   assert.equal(runAgainJson.migratedCount, 0);
   assert.equal(runAgainJson.skippedCount, 3);
 
-  const nbNotesAfter = await (await fetch(`${env.url}/api/apps/note-book/storage/notes`)).json();
-  assert.equal(nbNotesAfter.value.length, 1);
+  const nbNotesAfter = await (await fetch(`${env.url}/api/apps/note-book/storage/notes_v1`)).json();
+  assert.equal(nbNotesAfter.value.notes.length, 1);
+});
+
+test('整机搬家 merge 策略：同 ID 便签内容不同时保留双方为备份副本而不覆盖', async (t) => {
+  const envA = await createTempEnv();
+  const envB = await createTempEnv();
+  t.after(async () => {
+    await envA.cleanup();
+    await envB.cleanup();
+  });
+
+  await fetch(`${envA.url}/api/apps/install`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ sourcePath: path.join(APPS_DIR, 'note-book') })
+  });
+  await fetch(`${envB.url}/api/apps/install`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ sourcePath: path.join(APPS_DIR, 'note-book') })
+  });
+
+  await fetch(`${envA.url}/api/apps/note-book/storage/notes_v1`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({
+      value: { initialized: true, notes: [{ id: 'shared-1', title: '日程', content: 'A 版本内容', updatedAt: 100 }] }
+    })
+  });
+  await fetch(`${envB.url}/api/apps/note-book/storage/notes_v1`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({
+      value: { initialized: true, notes: [{ id: 'shared-1', title: '日程', content: 'B 版本不同内容', updatedAt: 200 }] }
+    })
+  });
+
+  const exportRes = await fetch(`${envA.url}/api/backup/export`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ includeCache: false })
+  });
+  const exportJson = await exportRes.json();
+
+  const importRes = await fetch(`${envB.url}/api/backup/import`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ zipBase64: exportJson.zipBase64, strategy: 'merge' })
+  });
+  assert.equal(importRes.status, 200);
+
+  const merged = await (await fetch(`${envB.url}/api/apps/note-book/storage/notes_v1`)).json();
+  assert.equal(merged.value.notes.length, 2);
+  assert.ok(merged.value.notes.some((n) => n.content === 'B 版本不同内容'));
+  assert.ok(merged.value.notes.some((n) => n.content === 'A 版本内容' && String(n.title).includes('备份副本')));
+});
+
+test('整机搬家 overwrite 事务性回滚：暂存写盘或提交换目录失败时原数据完整保留', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-backup-rollback-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, 'data');
+  const configStore = createConfigStore({ dataDir });
+  configStore.load();
+  const storageManager = createStorageManager({ dataDir });
+  const permissionEngine = createPermissionEngine({ dataDir, configStore });
+  const appManager = createAppManager({ dataDir, permissionEngine, storageManager, configStore });
+  await appManager.installApp({ sourcePath: path.join(APPS_DIR, 'note-book') });
+  configStore.update({ theme: 'dark', masterVolume: 0.42 });
+  storageManager.setValue('note-book', 'notes_v1', {
+    initialized: true,
+    notes: [{ id: 'orig-1', title: '原始便签', content: '绝不能丢', updatedAt: 100 }],
+  });
+
+  // 制造一份合法备份（来自源环境）
+  const srcRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-backup-src-'));
+  t.after(() => fs.rmSync(srcRoot, { recursive: true, force: true }));
+  const srcData = path.join(srcRoot, 'data');
+  const srcCfg = createConfigStore({ dataDir: srcData });
+  srcCfg.load();
+  srcCfg.update({ theme: 'light', masterVolume: 0.99 });
+  const srcStore = createStorageManager({ dataDir: srcData });
+  const srcPerm = createPermissionEngine({ dataDir: srcData, configStore: srcCfg });
+  const srcApps = createAppManager({ dataDir: srcData, permissionEngine: srcPerm, storageManager: srcStore, configStore: srcCfg });
+  await srcApps.installApp({ sourcePath: path.join(APPS_DIR, 'note-book') });
+  srcStore.setValue('note-book', 'notes_v1', {
+    initialized: true,
+    notes: [{ id: 'new-1', title: '新便签', content: '覆盖包内容', updatedAt: 200 }],
+  });
+  const srcMgr = createBackupManager({
+    dataDir: srcData,
+    configStore: srcCfg,
+    storageManager: srcStore,
+    permissionEngine: srcPerm,
+    appManager: srcApps,
+  });
+  const { zipBase64 } = await srcMgr.exportBackup({ saveToDisk: false });
+
+  // 1) 暂存写盘阶段模拟 ENOSPC 磁盘空间不足
+  let writeCount = 0;
+  const failStageFs = {
+    ...fs,
+    writeFileSync(filePath, data, opts) {
+      writeCount += 1;
+      if (writeCount >= 2) {
+        const err = new Error('ENOSPC: no space left on device');
+        err.code = 'ENOSPC';
+        throw err;
+      }
+      return fs.writeFileSync(filePath, data, opts);
+    },
+  };
+  const mgrStageFail = createBackupManager({
+    dataDir,
+    fsOps: failStageFs,
+    configStore,
+    storageManager,
+    permissionEngine,
+    appManager,
+  });
+  await assert.rejects(
+    () => mgrStageFail.importBackup({ zipBase64 }, { strategy: 'overwrite' }),
+    (err) => err.code === 'ENOSPC'
+  );
+  assert.equal(configStore.get().theme, 'dark');
+  assert.equal(storageManager.getValue('note-book', 'notes_v1').notes[0].id, 'orig-1');
+
+  // 2) 提交 swap 阶段模拟正向提交 renameSync 失败（回滚移动不受阻），验证已挪动目录按逆序完整回滚且无残留临时目录
+  let renameCount = 0;
+  const failCommitFs = {
+    ...fs,
+    renameSync(src, dest) {
+      if (!String(src).includes('.restore-backup-')) {
+        renameCount += 1;
+        if (renameCount >= 3) {
+          const err = new Error('EXDEV/ENOSPC commit failure');
+          err.code = 'ENOSPC';
+          throw err;
+        }
+      }
+      return fs.renameSync(src, dest);
+    },
+  };
+  const mgrCommitFail = createBackupManager({
+    dataDir,
+    fsOps: failCommitFs,
+    configStore,
+    storageManager,
+    permissionEngine,
+    appManager,
+  });
+  await assert.rejects(
+    () => mgrCommitFail.importBackup({ zipBase64 }, { strategy: 'overwrite' }),
+    (err) => err.code === 'ENOSPC'
+  );
+  assert.equal(configStore.get().theme, 'dark');
+  assert.equal(configStore.get().masterVolume, 0.42);
+  assert.equal(storageManager.getValue('note-book', 'notes_v1').notes[0].content, '绝不能丢');
+  const leftovers = fs.readdirSync(dataDir).filter((n) => n.startsWith('.restore-'));
+  assert.deepEqual(leftovers, []);
+});
+
+test('整机搬家 merge 幂等性：重复导入同一份含冲突与无标题便签的备份不会产生多余副本，且排除仅本次收藏', async (t) => {
+  const envA = await createTempEnv();
+  const envB = await createTempEnv();
+  t.after(async () => {
+    await envA.cleanup();
+    await envB.cleanup();
+  });
+
+  for (const env of [envA, envB]) {
+    for (const appId of ['note-book', 'music', 'hongguo']) {
+      await fetch(`${env.url}/api/apps/install`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ sourcePath: path.join(APPS_DIR, appId) }),
+      });
+    }
+  }
+
+  await fetch(`${envA.url}/api/apps/note-book/storage/notes_v1`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({
+      value: {
+        initialized: true,
+        notes: [
+          { id: 'c1', title: '日程', content: 'A 版本内容', updatedAt: 100 },
+          { id: 'c2', title: '', content: '无标题 A 内容', updatedAt: 101 },
+        ],
+      },
+    }),
+  });
+  await fetch(`${envA.url}/api/apps/music/storage/music_prefs_v2`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({
+      value: {
+        favorites: [
+          { id: 'keep-fav', title: '持久歌曲', artist: '歌手', sourceType: 'builtin', src: '/a.mp3' },
+          { id: 'tmp-fav', title: '临时本地', artist: '本地', sourceType: 'picked', sessionOnlyLocal: true },
+        ],
+      },
+    }),
+  });
+
+  await fetch(`${envB.url}/api/apps/note-book/storage/notes_v1`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({
+      value: {
+        initialized: true,
+        notes: [
+          { id: 'c1', title: '日程', content: 'B 版本不同内容', updatedAt: 200 },
+          { id: 'c2', title: '', content: '无标题 B 不同内容', updatedAt: 201 },
+        ],
+      },
+    }),
+  });
+
+  const exportJson = await (
+    await fetch(`${envA.url}/api/backup/export`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ includeCache: false }),
+    })
+  ).json();
+
+  // 连续 merge 导入 3 次同一备份
+  for (let i = 0; i < 3; i += 1) {
+    const res = await fetch(`${envB.url}/api/backup/import`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ zipBase64: exportJson.zipBase64, strategy: 'merge' }),
+    });
+    assert.equal(res.status, 200);
+  }
+
+  const notesAfter = await (await fetch(`${envB.url}/api/apps/note-book/storage/notes_v1`)).json();
+  assert.equal(notesAfter.value.notes.length, 4);
+  assert.equal(notesAfter.value.notes.filter((n) => n.content === 'A 版本内容').length, 1);
+  assert.equal(notesAfter.value.notes.filter((n) => n.content === '无标题 A 内容').length, 1);
+  assert.ok(!notesAfter.value.notes.some((n) => String(n.id).includes('_backup_')));
+
+  const musicAfter = await (await fetch(`${envB.url}/api/apps/music/storage/music_prefs_v2`)).json();
+  assert.equal(musicAfter.value.favorites.length, 1);
+  assert.equal(musicAfter.value.favorites[0].id, 'keep-fav');
+});
+
+test('整机搬家 overwrite 回滚二次失败时保留救援副本目录，且不吞掉错误 (#1)', async (t) => {
+  const dstRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-rollback2-dst-'));
+  const srcRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-rollback2-src-'));
+  t.after(() => {
+    fs.rmSync(dstRoot, { recursive: true, force: true });
+    fs.rmSync(srcRoot, { recursive: true, force: true });
+  });
+
+  const dataDir = path.join(dstRoot, 'data');
+  const configStore = createConfigStore({ dataDir });
+  configStore.load();
+  configStore.update({ theme: 'dark', masterVolume: 0.42 });
+  const storageManager = createStorageManager({ dataDir });
+  const permissionEngine = createPermissionEngine({ dataDir, configStore });
+  const appManager = createAppManager({ dataDir, permissionEngine, storageManager, configStore });
+  await appManager.installApp({ sourcePath: path.join(APPS_DIR, 'note-book') });
+  storageManager.setValue('note-book', 'notes_v1', {
+    initialized: true,
+    notes: [{ id: 'orig-save', title: '珍贵数据', content: '二次失败也必须留下备份副本', updatedAt: 100 }],
+  });
+
+  const srcData = path.join(srcRoot, 'data');
+  const srcCfg = createConfigStore({ dataDir: srcData });
+  srcCfg.load();
+  srcCfg.update({ theme: 'light', masterVolume: 0.9 });
+  const srcStore = createStorageManager({ dataDir: srcData });
+  const srcPerm = createPermissionEngine({ dataDir: srcData, configStore: srcCfg });
+  const srcApps = createAppManager({ dataDir: srcData, permissionEngine: srcPerm, storageManager: srcStore, configStore: srcCfg });
+  await srcApps.installApp({ sourcePath: path.join(APPS_DIR, 'note-book') });
+  const srcMgr = createBackupManager({
+    dataDir: srcData,
+    configStore: srcCfg,
+    storageManager: srcStore,
+    permissionEngine: srcPerm,
+    appManager: srcApps,
+  });
+  const { zipBase64 } = await srcMgr.exportBackup({ saveToDisk: false });
+
+  let forwardRenameCount = 0;
+  const failCommitAndRollbackFs = {
+    ...fs,
+    renameSync(src, dest) {
+      if (String(src).includes('.restore-backup-')) {
+        const err = new Error('EBUSY: rollback target locked');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      forwardRenameCount += 1;
+      if (forwardRenameCount >= 3) {
+        const err = new Error('ENOSPC commit swap failed');
+        err.code = 'ENOSPC';
+        throw err;
+      }
+      return fs.renameSync(src, dest);
+    },
+  };
+
+  const mgr = createBackupManager({
+    dataDir,
+    fsOps: failCommitAndRollbackFs,
+    configStore,
+    storageManager,
+    permissionEngine,
+    appManager,
+  });
+
+  let caught = null;
+  try {
+    await mgr.importBackup({ zipBase64 }, { strategy: 'overwrite' });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught);
+  assert.equal(caught.code, 'RESTORE_ROLLBACK_INCOMPLETE');
+  assert.equal(caught.statusCode, 500);
+  assert.ok(caught.backupDir && fs.existsSync(caught.backupDir), '回滚失败后必须保留救援副本目录');
+  assert.ok(Array.isArray(caught.rollbackFailures) && caught.rollbackFailures.length >= 1);
+  assert.ok(fs.readdirSync(caught.backupDir).length >= 1, '救援副本目录中应保留未恢复的原始文件或目录');
+  const leftoverStages = fs.readdirSync(dstRoot).filter((name) => name.includes('.restore-stage-'));
+  assert.equal(leftoverStages.length, 0);
+});
+
+test('整机搬家 merge 遇到损坏或结构异常本地存储时拒绝覆盖并报错 (#2)', async (t) => {
+  const srcEnv = await createTempEnv();
+  const dstEnv = await createTempEnv();
+  t.after(() => srcEnv.cleanup());
+  t.after(() => dstEnv.cleanup());
+
+  await fetch(`${srcEnv.url}/api/apps/install`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ sourcePath: path.join(APPS_DIR, 'note-book') }),
+  });
+  await fetch(`${srcEnv.url}/api/apps/note-book/storage/notes_v1`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ value: { initialized: true, notes: [{ id: 's1', title: '新', content: '新内容', updatedAt: 1 }] } }),
+  });
+  await fetch(`${srcEnv.url}/api/apps/install`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ sourcePath: path.join(APPS_DIR, 'music') }),
+  });
+  await fetch(`${srcEnv.url}/api/apps/music/storage/music_prefs_v2`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ value: { favorites: [{ id: 'f1', title: '新歌' }] } }),
+  });
+  await fetch(`${srcEnv.url}/api/apps/install`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ sourcePath: path.join(APPS_DIR, 'hongguo') }),
+  });
+  await fetch(`${srcEnv.url}/api/apps/hongguo/storage/hongguo_state_v1`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ value: { version: 1, history: { hongguo: [{ seriesId: 'h1', title: '新剧', updatedAt: 1 }], hghub: [] } } }),
+  });
+  const backupJson = await (
+    await fetch(`${srcEnv.url}/api/backup/export`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ includeCache: false }),
+    })
+  ).json();
+
+  await fetch(`${dstEnv.url}/api/apps/install`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ sourcePath: path.join(APPS_DIR, 'note-book') }),
+  });
+  await fetch(`${dstEnv.url}/api/apps/install`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ sourcePath: path.join(APPS_DIR, 'music') }),
+  });
+  await fetch(`${dstEnv.url}/api/apps/install`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ sourcePath: path.join(APPS_DIR, 'hongguo') }),
+  });
+
+  const nbKvFile = path.join(dstEnv.dataDir, 'storage', 'note-book', 'kv.json');
+  const musicKvFile = path.join(dstEnv.dataDir, 'storage', 'music', 'kv.json');
+  const hgKvFile = path.join(dstEnv.dataDir, 'storage', 'hongguo', 'kv.json');
+
+  // 1) 便签 kv.json 语法损坏
+  fs.mkdirSync(path.dirname(nbKvFile), { recursive: true });
+  const brokenRaw = '{"notes_v1": { broken json';
+  fs.writeFileSync(nbKvFile, brokenRaw, 'utf8');
+  let res = await fetch(`${dstEnv.url}/api/backup/import`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ zipBase64: backupJson.zipBase64, strategy: 'merge' }),
+  });
+  assert.equal(res.status, 500);
+  let body = await res.json();
+  assert.equal(body.error.code, 'STORAGE_CORRUPTED');
+  assert.equal(fs.readFileSync(nbKvFile, 'utf8'), brokenRaw);
+
+  // 2) 便签 notes_v1.notes 结构异常
+  const malformedNotes = JSON.stringify({ notes_v1: { initialized: true, notes: 'corrupted-not-array' } });
+  fs.writeFileSync(nbKvFile, malformedNotes, 'utf8');
+  res = await fetch(`${dstEnv.url}/api/backup/import`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ zipBase64: backupJson.zipBase64, strategy: 'merge' }),
+  });
+  assert.equal(res.status, 500);
+  assert.equal((await res.json()).error.code, 'STORAGE_CORRUPTED');
+  assert.equal(fs.readFileSync(nbKvFile, 'utf8'), malformedNotes);
+  fs.rmSync(nbKvFile, { force: true });
+
+  // 3) 音乐 favorites 结构异常
+  fs.mkdirSync(path.dirname(musicKvFile), { recursive: true });
+  const malformedMusic = JSON.stringify({ music_prefs_v2: { favorites: 'bad' } });
+  fs.writeFileSync(musicKvFile, malformedMusic, 'utf8');
+  res = await fetch(`${dstEnv.url}/api/backup/import`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ zipBase64: backupJson.zipBase64, strategy: 'merge' }),
+  });
+  assert.equal(res.status, 500);
+  assert.equal((await res.json()).error.code, 'STORAGE_CORRUPTED');
+  assert.equal(fs.readFileSync(musicKvFile, 'utf8'), malformedMusic);
+  fs.rmSync(musicKvFile, { force: true });
+
+  // 4) 红果 history 结构异常
+  fs.mkdirSync(path.dirname(hgKvFile), { recursive: true });
+  const malformedHg = JSON.stringify({ hongguo_state_v1: { history: { hongguo: 'bad' } } });
+  fs.writeFileSync(hgKvFile, malformedHg, 'utf8');
+  res = await fetch(`${dstEnv.url}/api/backup/import`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ zipBase64: backupJson.zipBase64, strategy: 'merge' }),
+  });
+  assert.equal(res.status, 500);
+  assert.equal((await res.json()).error.code, 'STORAGE_CORRUPTED');
+  assert.equal(fs.readFileSync(hgKvFile, 'utf8'), malformedHg);
+});
+
+test('整机搬家 overwrite 拒绝残缺空包与清单不一致备份，同时兼容合法空手机备份 (#3)', async (t) => {
+  const dstEnv = await createTempEnv();
+  const emptySrcEnv = await createTempEnv();
+  t.after(() => dstEnv.cleanup());
+  t.after(() => emptySrcEnv.cleanup());
+
+  await fetch(`${dstEnv.url}/api/apps/install`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ sourcePath: path.join(APPS_DIR, 'note-book') }),
+  });
+  await fetch(`${dstEnv.url}/api/apps/note-book/storage/notes_v1`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ value: { initialized: true, notes: [{ id: 'safe-1', title: '守护', content: '不能被空包清空', updatedAt: 1 }] } }),
+  });
+
+  // 1) 只有 backup-manifest.json 的空壳备份（即使 fileCount 写成 1）
+  const manifestOnlyZip = createZipBuffer([
+    {
+      name: 'backup-manifest.json',
+      data: Buffer.from(JSON.stringify({ format: 'dsh-phone-backup', schemaVersion: 1, exportedAt: Date.now(), appIds: [], fileCount: 1 })),
+    },
+  ]);
+  let res = await fetch(`${dstEnv.url}/api/backup/import`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ zipBase64: manifestOnlyZip.toString('base64'), strategy: 'overwrite' }),
+  });
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error.code, 'INVALID_BACKUP');
+
+  // 2) fileCount 与实际条目数不一致
+  const badCountZip = createZipBuffer([
+    {
+      name: 'backup-manifest.json',
+      data: Buffer.from(JSON.stringify({ format: 'dsh-phone-backup', schemaVersion: 1, exportedAt: Date.now(), appIds: [], fileCount: 9 })),
+    },
+    { name: 'config.json', data: Buffer.from(JSON.stringify({ theme: 'light' })) },
+  ]);
+  res = await fetch(`${dstEnv.url}/api/backup/import`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ zipBase64: badCountZip.toString('base64'), strategy: 'overwrite' }),
+  });
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error.code, 'INVALID_BACKUP');
+
+  // 3) 声明了 appIds 但缺少 apps-installed/<id>/manifest.json
+  const missingAppZip = createZipBuffer([
+    {
+      name: 'backup-manifest.json',
+      data: Buffer.from(JSON.stringify({ format: 'dsh-phone-backup', schemaVersion: 1, exportedAt: Date.now(), appIds: ['note-book'], fileCount: 2 })),
+    },
+    { name: 'config.json', data: Buffer.from(JSON.stringify({ theme: 'light' })) },
+  ]);
+  res = await fetch(`${dstEnv.url}/api/backup/import`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ zipBase64: missingAppZip.toString('base64'), strategy: 'overwrite' }),
+  });
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error.code, 'INVALID_BACKUP');
+
+  // 验证原有便签完整无损
+  const stillThere = await (await fetch(`${dstEnv.url}/api/apps/note-book/storage/notes_v1`)).json();
+  assert.equal(stillThere.value.notes[0].id, 'safe-1');
+
+  // 4) 合法零应用新手机导出包应正常通过覆盖导入
+  await fetch(`${emptySrcEnv.url}/api/config`, {
+    method: 'PATCH',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ theme: 'dark' }),
+  });
+  const emptyExport = await (
+    await fetch(`${emptySrcEnv.url}/api/backup/export`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ includeCache: false }),
+    })
+  ).json();
+  res = await fetch(`${dstEnv.url}/api/backup/import`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ zipBase64: emptyExport.zipBase64, strategy: 'overwrite' }),
+  });
+  assert.equal(res.status, 200);
+  const cfgAfter = await (await fetch(`${dstEnv.url}/api/config`)).json();
+  assert.equal(cfgAfter.config.theme, 'dark');
 });

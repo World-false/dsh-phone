@@ -230,6 +230,17 @@ export function createFrontendHostBridge({ sseBus, commandTimeoutMs = 8000 } = {
     }
   }
 
+  function removeQuickButtons(appId = null, id = null, { temporaryOnly = false, instanceToken = null } = {}) {
+    for (let i = registeredQuickButtons.length - 1; i >= 0; i -= 1) {
+      const item = registeredQuickButtons[i];
+      if (appId && item.appId !== appId) continue;
+      if (id && item.id !== String(id)) continue;
+      if (temporaryOnly && !item.temporary) continue;
+      if (instanceToken && item.instanceToken !== String(instanceToken)) continue;
+      registeredQuickButtons.splice(i, 1);
+    }
+  }
+
   function closeAll() {
     for (const [, pending] of pendingCommands.entries()) {
       clearTimeout(pending.timer);
@@ -254,6 +265,7 @@ export function createFrontendHostBridge({ sseBus, commandTimeoutMs = 8000 } = {
     dispatchCommand,
     resolveCommandResult,
     upsertQuickButton,
+    removeQuickButtons,
     getQuickButtons: () => registeredQuickButtons.map((b) => ({ ...b })),
     closeAll,
   };
@@ -481,21 +493,25 @@ export function createDshHostAdapter({
       };
     },
 
-    async registerQuickButton({ appId, id, label, icon } = {}) {
+    async registerQuickButton({ appId, id, label, icon, temporary = false, instanceToken = null } = {}) {
       if (!id || !label) {
         throw createBridgeError('INVALID_PARAMS', 'registerQuickButton 需要提供 id 和 label');
       }
+      const isTemporary = Boolean(temporary);
       const button = {
         appId: appId || 'unknown',
         id: String(id),
         label: String(label),
         icon: icon ? String(icon) : '',
+        temporary: isTemporary,
+        instanceToken: isTemporary && instanceToken ? String(instanceToken) : null,
       };
       const mode = requireHostOrCtx(['registerQuickButton'], '挂载 DSH 固定位置快捷按钮');
       if (mode.mode === 'injected') {
         const result = await invokeInjected(mode.fn, '挂载 DSH 固定位置快捷按钮', button);
         return {
           registered: result?.registered !== false,
+          temporary: isTemporary,
           button: result?.button || button,
         };
       }
@@ -503,14 +519,35 @@ export function createDshHostAdapter({
       bridge.upsertQuickButton(button);
       const delivery = await bridge.dispatchCommand(
         'registerQuickButton',
-        { button, buttons: bridge.getQuickButtons() },
+        { ...button, button, buttons: bridge.getQuickButtons() },
         { waitAck: false }
       );
       return {
         registered: true,
+        temporary: isTemporary,
         queued: Boolean(delivery?.queued),
         button,
       };
+    },
+
+    async unregisterQuickButtons(appId = null, id = null, opts = {}) {
+      bridge.removeQuickButtons(appId, id, opts);
+      const host = resolveInjectedHost();
+      if (host && typeof host.unregisterQuickButtons === 'function') {
+        await invokeInjected(host.unregisterQuickButtons.bind(host), '注销快捷按钮', appId, id, opts);
+      }
+      await bridge.dispatchCommand(
+        'unregisterQuickButton',
+        {
+          appId: appId || null,
+          id: id ? String(id) : null,
+          temporaryOnly: Boolean(opts?.temporaryOnly),
+          instanceToken: opts?.instanceToken || null,
+          buttons: bridge.getQuickButtons(),
+        },
+        { waitAck: false }
+      );
+      return { unregistered: true, remaining: bridge.getQuickButtons().length };
     },
 
     async triggerQuickButton({ appId, actionId, id, payload } = {}) {
@@ -525,6 +562,8 @@ export function createDshHostAdapter({
         appId: appId || matched?.appId || null,
         actionId: String(targetId),
         payload: payload ?? null,
+        temporary: Boolean(matched?.temporary),
+        instanceToken: matched?.instanceToken || null,
         ts: Date.now(),
       };
       const host = resolveInjectedHost();
@@ -697,10 +736,11 @@ export function createDshHostAdapter({
       }
 
       const toolName = String(schema.name);
-      const prevDisposer = registeredTools.get(toolName);
-      if (prevDisposer) {
+      const ownerAppId = appId || 'unknown';
+      const prevEntry = registeredTools.get(toolName);
+      if (prevEntry?.disposer) {
         try {
-          prevDisposer();
+          prevEntry.disposer();
         } catch {
           // 忽略旧工具反注册错误
         }
@@ -720,7 +760,7 @@ export function createDshHostAdapter({
 
       const disposer = tools.register({
         name: toolName,
-        description: String(schema.description || `来自小手机应用 ${appId || 'unknown'} 的工具`),
+        description: String(schema.description || `来自小手机应用 ${ownerAppId} 的工具`),
         parameters: normalizedParams,
         output: {
           schema: {
@@ -739,8 +779,11 @@ export function createDshHostAdapter({
           ],
         },
         async execute(args) {
+          if (!registeredTools.has(toolName)) {
+            throw createBridgeError('PERMISSION_DENIED', `工具 ${toolName} 已被停用或注销`);
+          }
           sseBus?.emit('dsh.toolCalled', {
-            appId: appId || 'unknown',
+            appId: ownerAppId,
             toolName,
             args: args || {},
             ts: Date.now(),
@@ -748,21 +791,21 @@ export function createDshHostAdapter({
           return {
             ok: true,
             tool: toolName,
-            appId: appId || 'unknown',
+            appId: ownerAppId,
             args: args || {},
           };
         },
       });
 
-      if (typeof disposer === 'function') {
-        registeredTools.set(toolName, disposer);
-        unsubscribers.push(disposer);
-      }
+      registeredTools.set(toolName, {
+        appId: ownerAppId,
+        disposer: typeof disposer === 'function' ? disposer : null,
+      });
 
       return {
         registered: true,
         tool: {
-          appId: appId || 'unknown',
+          appId: ownerAppId,
           name: toolName,
           description: String(schema.description || ''),
           parameters: normalizedParams,
@@ -770,7 +813,26 @@ export function createDshHostAdapter({
       };
     },
 
-    async readChats(query = {}) {
+    async unregisterTools(appId = null, name = null) {
+      let removed = 0;
+      for (const [toolName, entry] of Array.from(registeredTools.entries())) {
+        if (appId && entry.appId !== appId) continue;
+        if (name && toolName !== String(name)) continue;
+        registeredTools.delete(toolName);
+        if (typeof entry.disposer === 'function') {
+          try {
+            entry.disposer();
+          } catch {
+            // ignore
+          }
+        }
+        removed += 1;
+      }
+      return { unregistered: true, removed };
+    },
+
+    async readChats(input = {}) {
+      const query = input?.query && typeof input.query === 'object' ? input.query : input;
       const mode = requireHostOrCtx(['readChats'], '读取 DSH 当前或历史对话');
       if (mode.mode === 'injected') {
         return invokeInjected(mode.fn, '读取 DSH 当前或历史对话', query);
@@ -839,7 +901,8 @@ export function createDshHostAdapter({
       };
     },
 
-    async modifyChats(op = {}) {
+    async modifyChats(input = {}) {
+      const op = input?.op && typeof input.op === 'object' ? input.op : input;
       const action = op?.action || op?.type;
       if (!action) {
         throw createBridgeError('INVALID_PARAMS', 'modifyChats 需要提供 action');
@@ -940,7 +1003,8 @@ export function createDshHostAdapter({
       throw createBridgeError('DSH_UNAVAILABLE', `当前 DSH 版本不支持 modifyChats 动作: ${action}`);
     },
 
-    async readMemory(query = {}) {
+    async readMemory(input = {}) {
+      const query = input?.query && typeof input.query === 'object' ? input.query : input;
       const mode = requireHostOrCtx(['readMemory'], '读取角色设定/记忆/知识库');
       if (mode.mode === 'injected') {
         return invokeInjected(mode.fn, '读取角色设定/记忆/知识库', query);
@@ -1039,6 +1103,15 @@ export function createDshHostAdapter({
 
     dispose() {
       bridge.closeAll();
+      for (const entry of registeredTools.values()) {
+        if (typeof entry?.disposer === 'function') {
+          try {
+            entry.disposer();
+          } catch {
+            // ignore
+          }
+        }
+      }
       registeredTools.clear();
       while (unsubscribers.length > 0) {
         const unsub = unsubscribers.pop();

@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
   <title>DSH 小手机</title>
   <link rel="stylesheet" href="./web/styles/tokens.css" />
   <link rel="stylesheet" href="./web/styles/shell.css" />
@@ -10,36 +11,57 @@
 </head>
 <body>
   <div id="phone-stage" class="phone-stage">
-    <div id="phone-frame" class="phone-frame mode-mini" role="application" aria-label="DSH 小手机">
+    <div id="phone-frame" class="phone-frame mode-mini" data-nav="desktop" role="application" aria-label="DSH 小手机">
       <!-- 四边四角自由拖拽缩放手柄 -->
-      <div class="resize-handle" data-dir="n"></div>
-      <div class="resize-handle" data-dir="s"></div>
-      <div class="resize-handle" data-dir="w"></div>
-      <div class="resize-handle" data-dir="e"></div>
-      <div class="resize-handle" data-dir="nw"></div>
-      <div class="resize-handle" data-dir="ne"></div>
-      <div class="resize-handle" data-dir="sw"></div>
-      <div class="resize-handle" data-dir="se"></div>
+      <div class="resize-handle" data-dir="n" aria-hidden="true"></div>
+      <div class="resize-handle" data-dir="s" aria-hidden="true"></div>
+      <div class="resize-handle" data-dir="w" aria-hidden="true"></div>
+      <div class="resize-handle" data-dir="e" aria-hidden="true"></div>
+      <div class="resize-handle" data-dir="nw" aria-hidden="true"></div>
+      <div class="resize-handle" data-dir="ne" aria-hidden="true"></div>
+      <div class="resize-handle" data-dir="sw" aria-hidden="true"></div>
+      <div class="resize-handle" data-dir="se" aria-hidden="true"></div>
 
-      <!-- 顶部状态栏 -->
-      <header class="phone-status-bar">
+      <!-- 统一单行顶栏 / Windows 风格可拖拽标题栏 -->
+      <header id="phone-header" class="phone-status-bar">
         <div class="status-left">
-          <span id="status-clock" class="status-clock">00:00</span>
-          <span id="dsh-status-pill" class="dsh-pill" title="DSH 助手状态">
-            <span class="dsh-dot"></span>
-            <span id="dsh-status-text">助手空闲</span>
-          </span>
-        </div>
-        <div class="status-right">
-          <div class="mode-switcher" role="group" aria-label="窗口形态切换">
-            <button type="button" class="mode-btn is-active" data-mode="mini" title="小手机 (280×420)">小</button>
-            <button type="button" class="mode-btn" data-mode="large" title="大手机">大</button>
-            <button type="button" class="mode-btn" data-mode="tablet" title="居中大屏平板">平板</button>
+          <div class="header-desktop-group">
+            <span id="status-clock" class="status-clock">00:00</span>
+            <span id="dsh-status-pill" class="dsh-pill" title="DSH 助手状态">
+              <span class="dsh-dot"></span>
+              <span id="dsh-status-text">助手空闲</span>
+            </span>
           </div>
-          <button type="button" id="btn-volume" class="status-icon-btn" title="音量控制">🔊</button>
-          <button type="button" id="btn-theme" class="status-icon-btn" title="切换深浅色">◐</button>
-          <button type="button" id="btn-settings" class="status-icon-btn" title="设置">⚙</button>
-          <button type="button" id="btn-collapse-shell" class="status-icon-btn hidden" title="收起小手机">✕</button>
+          <div class="header-app-group">
+            <button type="button" id="btn-app-back" class="header-nav-btn" title="返回桌面（保留后台/暂停状态）" aria-label="返回桌面"></button>
+            <span id="app-nav-title" class="app-nav-title">应用</span>
+          </div>
+          <div class="header-settings-group">
+            <button type="button" id="btn-settings-close" class="header-nav-btn" title="返回桌面" aria-label="返回桌面"></button>
+            <span class="header-view-title">手机设置</span>
+          </div>
+        </div>
+
+        <div class="status-right">
+          <div class="header-app-actions">
+            <button type="button" id="btn-app-fullscreen" class="status-icon-btn" title="切换全屏" aria-label="切换全屏"></button>
+            <button type="button" id="btn-app-close" class="status-icon-btn status-icon-btn--danger" title="彻底退出当前应用" aria-label="关闭当前应用"></button>
+          </div>
+
+          <div class="mode-switcher" role="group" aria-label="窗口尺寸预设">
+            <button type="button" class="mode-btn is-active" data-mode="mini" title="小窗 (280×420)">小</button>
+            <button type="button" class="mode-btn" data-mode="large" title="中窗 (430×780)">中</button>
+            <button type="button" class="mode-btn" data-mode="tablet" title="大窗 (900×660)">大</button>
+          </div>
+          <button type="button" id="btn-preset-cycle" class="status-icon-btn mode-cycle-btn" title="切换小/中/大尺寸预设" aria-label="切换窗口尺寸">小</button>
+
+          <button type="button" id="btn-volume" class="status-icon-btn" title="音量控制" aria-label="音量控制"></button>
+          <button type="button" id="btn-theme" class="status-icon-btn" title="切换深浅色主题" aria-label="切换深浅色主题"></button>
+
+          <div class="win-controls" role="group" aria-label="窗口控制">
+            <button type="button" id="btn-collapse-shell" class="status-icon-btn win-btn hidden" title="最小化到悬浮球（保持当前界面与权限内后台运行）" aria-label="最小化"></button>
+            <button type="button" id="btn-window-max" class="status-icon-btn win-btn" title="最大化 / 还原" aria-label="最大化 / 还原"></button>
+          </div>
         </div>
       </header>
 
@@ -50,16 +72,8 @@
 
         <!-- 应用运行视图（默认移至底层而非 display:none，保证后台 iframe 不重载不休眠） -->
         <section id="view-app" class="view-panel app-stage is-bg-stage">
-          <div class="app-nav-bar">
-            <button type="button" id="btn-app-back" class="btn-secondary btn-sm">← 桌面</button>
-            <div id="app-nav-title" class="app-nav-title">应用</div>
-            <div style="display:flex;gap:4px;">
-              <button type="button" id="btn-app-fullscreen" class="btn-secondary btn-sm" title="全屏切换">⛶</button>
-              <button type="button" id="btn-app-close" class="btn-secondary btn-sm" title="关闭此应用">关闭</button>
-            </div>
-          </div>
           <div id="app-unresponsive-banner" class="app-unresponsive-banner hidden">
-            <span>⚠️ 当前应用超过 15 秒未响应心跳，可能已卡死</span>
+            <span id="app-unresponsive-text">当前应用超过 15 秒未响应心跳，可能已卡顿</span>
             <button type="button" id="btn-app-force-kill" class="btn-danger btn-sm">强行结束</button>
           </div>
           <div id="app-iframe-host" class="app-iframe-host"></div>
@@ -67,10 +81,6 @@
 
         <!-- 设置视图 -->
         <section id="view-settings" class="view-panel settings-view hidden">
-          <div class="settings-topbar">
-            <strong>手机设置</strong>
-            <button type="button" id="btn-settings-close" class="btn-secondary btn-sm">返回桌面</button>
-          </div>
           <div id="settings-container"></div>
         </section>
 
@@ -85,7 +95,7 @@
           <div class="recents-card">
             <div class="recents-header">
               <strong>最近任务</strong>
-              <div style="display:flex;gap:6px;">
+              <div class="recents-header-actions">
                 <button type="button" id="btn-recents-clear" class="btn-danger btn-sm">全部清理</button>
                 <button type="button" id="btn-recents-close" class="btn-secondary btn-sm">收起</button>
               </div>
@@ -97,15 +107,15 @@
 
       <!-- 底部导航栏 -->
       <footer class="phone-bottom-dock">
-        <button type="button" id="dock-recents" class="dock-btn">▢ 最近任务 (<span id="recents-count">0</span>)</button>
-        <button type="button" id="dock-home" class="dock-btn is-active">○ 桌面</button>
-        <button type="button" id="dock-settings" class="dock-btn">⚙ 设置</button>
+        <button type="button" id="dock-recents" class="dock-btn"><span class="dock-ico" data-dock-icon="recents"></span><span>任务</span><span id="recents-count" class="dock-badge">0</span></button>
+        <button type="button" id="dock-home" class="dock-btn is-active"><span class="dock-ico" data-dock-icon="home"></span><span>桌面</span></button>
+        <button type="button" id="dock-settings" class="dock-btn"><span class="dock-ico" data-dock-icon="settings"></span><span>设置</span></button>
       </footer>
 
       <!-- 拖拽安装包提示遮罩 -->
       <div id="phone-drop-overlay" class="phone-drop-overlay hidden" aria-hidden="true">
         <div class="phone-drop-card">
-          <div class="phone-drop-icon">📦</div>
+          <div class="phone-drop-icon" id="phone-drop-icon"></div>
           <div class="phone-drop-title">松开鼠标安装应用包</div>
           <div class="phone-drop-desc">支持 .dshphone 与 .zip 应用包，安装前会先展示权限清单</div>
         </div>

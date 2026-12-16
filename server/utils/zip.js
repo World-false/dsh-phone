@@ -9,6 +9,8 @@ const SIG_EOCD = 0x06054b50;
 const FLAG_UTF8 = 0x0800;
 const METHOD_STORE = 0;
 const METHOD_DEFLATE = 8;
+const MAX_ZIP_ENTRY_BYTES = 128 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES = 512 * 1024 * 1024;
 
 function createZipError(code, message, statusCode = 400) {
   const err = new Error(message);
@@ -254,9 +256,17 @@ export function parseZipBuffer(buf) {
   const zipBuf = toBufferInput(buf);
   const records = readCentralDirectoryRecords(zipBuf);
   const entries = [];
+  let totalUncompressed = 0;
 
   for (const rec of records) {
     const cleanName = validateZipEntryName(rec.rawName);
+    if (rec.uncompressedSize > MAX_ZIP_ENTRY_BYTES) {
+      throw createZipError('ZIP_TOO_LARGE', `ZIP 单文件超出安全上限 (128MB)：${cleanName}`);
+    }
+    totalUncompressed += rec.uncompressedSize;
+    if (totalUncompressed > MAX_ZIP_TOTAL_BYTES) {
+      throw createZipError('ZIP_TOO_LARGE', 'ZIP 解压总体积超出安全上限 (512MB)');
+    }
     const offset = rec.localHeaderOffset;
 
     if (offset + 30 > zipBuf.length || zipBuf.readUInt32LE(offset) !== SIG_LOCAL_FILE_HEADER) {
@@ -278,7 +288,7 @@ export function parseZipBuffer(buf) {
     if (rec.method === METHOD_STORE) {
       data = Buffer.from(compressedSlice);
     } else if (rec.method === METHOD_DEFLATE) {
-      data = zlib.inflateRawSync(compressedSlice);
+      data = zlib.inflateRawSync(compressedSlice, { maxOutputLength: MAX_ZIP_ENTRY_BYTES });
     } else {
       throw createZipError('UNSUPPORTED_ZIP_METHOD', `不支持的 ZIP 压缩方式 (${rec.method})：${cleanName}`);
     }

@@ -4,6 +4,7 @@
  */
 
 import { renderThreeTierPermissionTree } from './permission-ui.js';
+import { iconSvg } from './icons.js';
 
 const TABLET_BACKDROP_STORAGE_KEY = 'dsh-phone:tabletBackdrop';
 
@@ -203,6 +204,21 @@ function createApiBridge(api) {
         body: {},
       });
     },
+    async listBundledApps() {
+      if (typeof api?.listBundledApps === 'function') {
+        return api.listBundledApps();
+      }
+      return requestJson('/api/apps/bundled');
+    },
+    async upgradeBundledApp(appId) {
+      if (typeof api?.upgradeBundledApp === 'function') {
+        return api.upgradeBundledApp(appId);
+      }
+      return requestJson(`/api/apps/bundled/${encodeURIComponent(appId)}/upgrade`, {
+        method: 'POST',
+        body: {},
+      });
+    },
     async exportBackupDownload(payload = {}) {
       if (typeof api?.exportBackupDownload === 'function') {
         const res = await api.exportBackupDownload(payload);
@@ -273,6 +289,8 @@ export function createSettingsView({
   onAppPermissionsChanged,
   onUninstallApp,
   onOpenApp,
+  onBeforeBackup,
+  confirmAction,
 } = {}) {
   if (!container) {
     throw new Error('createSettingsView 需要传入 container DOM 元素');
@@ -317,6 +335,9 @@ export function createSettingsView({
     selectedIds: new Set(),
     targetOverride: '',
   };
+  let cachedCacheStats = null;
+  let cachedMonitorSnap = null;
+  let cachedBundledApps = null;
   let destroyed = false;
 
   function getAppOpenState(appId) {
@@ -447,7 +468,7 @@ export function createSettingsView({
     const body = createEl('div', 'settings-section-body');
 
     // 全局 promptAfterDenyDefault 开关
-    const nagRow = createEl('div', 'settings-row');
+    const nagRow = createEl('div', 'settings-row settings-row--switch');
     const nagInfo = createEl('div', 'settings-row-info');
     nagInfo.appendChild(createEl('div', 'settings-row-label', '拒绝后下次用到时继续弹窗询问'));
     nagInfo.appendChild(
@@ -514,9 +535,9 @@ export function createSettingsView({
     const winCtrl = createEl('div', 'settings-control');
     const winSelect = createEl('select', 'perm-select');
     for (const [val, text] of [
-      ['mini', '小手机'],
-      ['large', '大手机'],
-      ['tablet', '居中大屏平板'],
+      ['mini', '小窗 (280×420)'],
+      ['large', '中窗 (430×780)'],
+      ['tablet', '大窗 (900×660)'],
     ]) {
       const opt = createEl('option', '', text);
       opt.value = val;
@@ -527,20 +548,6 @@ export function createSettingsView({
     winCtrl.appendChild(winSelect);
     winRow.appendChild(winCtrl);
     body.appendChild(winRow);
-
-    // 平板背景遮罩开关
-    const maskRow = createEl('div', 'settings-row');
-    const maskInfo = createEl('div', 'settings-row-info');
-    maskInfo.appendChild(createEl('div', 'settings-row-label', '居中平板模式背景遮罩'));
-    maskInfo.appendChild(createEl('div', 'settings-row-desc', '切换到居中大屏平板时，在背后加一层半透明暗色遮罩'));
-    maskRow.appendChild(maskInfo);
-    const maskCtrl = createEl('div', 'settings-control');
-    const { label: maskSwitch } = makeSwitch(currentState.config.tabletBackdrop !== false, (checked) => {
-      saveConfigPatch({ tabletBackdrop: checked });
-    });
-    maskCtrl.appendChild(maskSwitch);
-    maskRow.appendChild(maskCtrl);
-    body.appendChild(maskRow);
 
     // 界面主题
     const themeRow = createEl('div', 'settings-row');
@@ -617,7 +624,10 @@ export function createSettingsView({
     );
     muteBtn.type = 'button';
     muteBtn.addEventListener('click', () => {
-      saveConfigPatch({ masterMuted: !currentState.config.masterMuted });
+      const nextMuted = !currentState.config.masterMuted;
+      muteBtn.classList.toggle('is-active', nextMuted);
+      muteBtn.textContent = nextMuted ? '已静音' : '静音';
+      saveConfigPatch({ masterMuted: nextMuted });
     });
 
     volCtrl.appendChild(volSlider);
@@ -762,7 +772,7 @@ export function createSettingsView({
         appBody.appendChild(appVolRow);
 
         // 单应用 promptAfterDeny 开关
-        const appNagRow = createEl('div', 'settings-row');
+        const appNagRow = createEl('div', 'settings-row settings-row--switch');
         const appNagInfo = createEl('div', 'settings-row-info');
         appNagInfo.appendChild(createEl('div', 'settings-row-label', '拒绝后下次继续弹窗'));
         appNagInfo.appendChild(
@@ -774,7 +784,7 @@ export function createSettingsView({
           try {
             const updated = await client.updateAppPermissions(appId, { promptAfterDeny: checked });
             app.permissions = updated;
-            onAppPermissionsChanged?.(appId, updated);
+            onAppPermissionsChanged?.(appId, updated, {});
             showToast(`已更新“${appName}”弹窗设置`);
           } catch (err) {
             showToast(err.message || '更新设置失败', true);
@@ -817,7 +827,7 @@ export function createSettingsView({
                 const nextStates = updated?.permissions || {};
                 const nextAllowed = declaredList.filter((d) => nextStates[d.id] === 'allow').length;
                 subEl.textContent = `已允许 ${nextAllowed}/${declaredList.length} 项声明权限 · 缓存 ${formatBytes(app.cache?.bytes || 0)}`;
-                onAppPermissionsChanged?.(appId, updated);
+                onAppPermissionsChanged?.(appId, updated, patchPerms);
                 showToast(`“${appName}”权限已热生效`);
               } catch (err) {
                 showToast(err.message || '权限更新失败', true);
@@ -1011,15 +1021,113 @@ export function createSettingsView({
       }
     }
 
-    drawCacheCards([]);
-    client
-      .listCacheStats()
-      .then((res) => {
-        if (!destroyed && Array.isArray(res?.apps)) {
-          drawCacheCards(res.apps);
+    drawCacheCards(cachedCacheStats || []);
+    if (!cachedCacheStats) {
+      client
+        .listCacheStats()
+        .then((res) => {
+          if (!destroyed && Array.isArray(res?.apps)) {
+            cachedCacheStats = res.apps;
+            drawCacheCards(res.apps);
+          }
+        })
+        .catch(() => {});
+    }
+
+    sec.appendChild(body);
+    root.appendChild(sec);
+  }
+
+  function renderBundledUpdatesSection(root) {
+    const sec = createEl('section', 'settings-section');
+    sec.appendChild(createEl('h3', 'settings-section-title', '内置应用保数据更新'));
+
+    const body = createEl('div', 'settings-section-body');
+    const topRow = createEl('div', 'settings-subcard-top');
+    topRow.appendChild(
+      createEl('span', 'settings-row-desc', '不会自动覆盖你修改过的源码；如需升级内置新版，请在这里手动保留数据更新。')
+    );
+    const checkBtn = createEl('button', 'perm-mini-btn', '检查更新');
+    checkBtn.type = 'button';
+    topRow.appendChild(checkBtn);
+    body.appendChild(topRow);
+
+    const listEl = createEl('div', 'settings-card-list');
+    body.appendChild(listEl);
+
+    function drawBundledList(items = []) {
+      listEl.innerHTML = '';
+      if (!Array.isArray(items) || items.length === 0) {
+        listEl.appendChild(createEl('div', 'perm-tree-empty', '未检测到内置应用包'));
+        return;
+      }
+      for (const item of items) {
+        const card = createEl('div', 'settings-subcard');
+        const rowTop = createEl('div', 'settings-subcard-top');
+        rowTop.appendChild(createEl('span', 'settings-subcard-title', item.name || item.id));
+        const badgeText = !item.installed
+          ? `未安装 · 内置 v${item.bundledVersion}`
+          : item.hasUpdate
+            ? `v${item.installedVersion} → v${item.bundledVersion}`
+            : `已是最新 v${item.installedVersion}`;
+        rowTop.appendChild(
+          createEl('span', item.hasUpdate ? 'perm-alert-badge' : 'perm-ok-badge', badgeText)
+        );
+        card.appendChild(rowTop);
+
+        if (!item.installed || item.hasUpdate) {
+          const actRow = createEl('div', 'settings-inline-form');
+          const upgBtn = createEl(
+            'button',
+            'perm-btn perm-btn--primary',
+            item.installed ? '保数据升级到此版本' : '安装内置应用'
+          );
+          upgBtn.type = 'button';
+          upgBtn.addEventListener('click', async () => {
+            upgBtn.disabled = true;
+            try {
+              await client.upgradeBundledApp(item.id);
+              const [freshApps, bundledRes] = await Promise.all([
+                client.listApps().catch(() => null),
+                client.listBundledApps().catch(() => null),
+              ]);
+              if (Array.isArray(freshApps)) currentState.apps = freshApps;
+              const bundledItems = bundledRes?.items || bundledRes?.apps;
+              if (Array.isArray(bundledItems)) cachedBundledApps = bundledItems;
+              showToast(`“${item.name || item.id}”已保数据更新至 v${item.bundledVersion}`);
+              renderView();
+            } catch (err) {
+              showToast(err.message || '更新内置应用失败', true);
+              upgBtn.disabled = false;
+            }
+          });
+          actRow.appendChild(upgBtn);
+          card.appendChild(actRow);
         }
-      })
-      .catch(() => {});
+        listEl.appendChild(card);
+      }
+    }
+
+    async function fetchBundled() {
+      try {
+        const res = await client.listBundledApps();
+        const items = res?.items || res?.apps;
+        if (!destroyed && Array.isArray(items)) {
+          cachedBundledApps = items;
+          drawBundledList(cachedBundledApps);
+        }
+      } catch {
+        // 忽略可选接口错误
+      }
+    }
+
+    checkBtn.addEventListener('click', fetchBundled);
+    if (cachedBundledApps) {
+      drawBundledList(cachedBundledApps);
+    } else {
+      listEl.appendChild(createEl('div', 'perm-tree-empty', '正在检查内置应用版本…'));
+      fetchBundled();
+    }
 
     sec.appendChild(body);
     root.appendChild(sec);
@@ -1042,71 +1150,76 @@ export function createSettingsView({
     const listEl = createEl('div', 'settings-card-list');
     body.appendChild(listEl);
 
+    function renderMonitorSnap(snap) {
+      if (destroyed) return;
+      const limits = snap?.limits || currentState.config.resourceLimits || {};
+      summaryEl.textContent = `告警阈值：内存 ${limits.maxRssMb || 512} MB · CPU ${limits.maxCpuPercent || 90}% · 无响应 ${Math.round((limits.heartbeatTimeoutMs || 15000) / 1000)} 秒`;
+      listEl.innerHTML = '';
+
+      const items = Array.isArray(snap?.apps) ? snap.apps : [];
+      if (items.length === 0) {
+        listEl.appendChild(createEl('div', 'perm-tree-empty', '当前没有正在运行本地后台或上报心跳的应用'));
+        return;
+      }
+
+      for (const item of items) {
+        const app = currentState.apps.find((a) => a.id === item.appId);
+        const appName = app?.manifest?.name || item.appId;
+        const isUnresponsive = Boolean(item.heartbeat?.unresponsive);
+        const isOverLimit = Boolean(item.backend?.overLimit);
+
+        const card = createEl('div', 'settings-subcard');
+        if (isUnresponsive || isOverLimit) card.classList.add('settings-subcard--alert');
+
+        const rowTop = createEl('div', 'settings-subcard-top');
+        rowTop.appendChild(createEl('span', 'settings-subcard-title', appName));
+
+        const badges = createEl('div', 'settings-badge-row');
+        if (item.heartbeat) {
+          badges.appendChild(
+            createEl(
+              'span',
+              isUnresponsive ? 'perm-alert-badge' : 'perm-ok-badge',
+              isUnresponsive ? '页面无响应' : '心跳正常'
+            )
+          );
+        }
+        if (item.backend) {
+          badges.appendChild(
+            createEl(
+              'span',
+              isOverLimit ? 'perm-alert-badge' : 'perm-count-pill',
+              `后台 PID ${item.backend.pid} · ${item.backend.rssMb} MB · CPU ${item.backend.cpuPercent}%`
+            )
+          );
+        }
+        rowTop.appendChild(badges);
+        card.appendChild(rowTop);
+
+        const actionRow = createEl('div', 'settings-inline-form');
+        const killBtn = createEl('button', 'perm-btn perm-btn--danger', '强行结束');
+        killBtn.type = 'button';
+        killBtn.addEventListener('click', async () => {
+          try {
+            await client.forceKillApp(item.appId);
+            showToast(`已强行结束“${appName}”`);
+            loadMonitor();
+          } catch (err) {
+            showToast(err.message || '强行结束失败', true);
+          }
+        });
+        actionRow.appendChild(killBtn);
+        card.appendChild(actionRow);
+
+        listEl.appendChild(card);
+      }
+    }
+
     async function loadMonitor() {
       try {
         const snap = await client.getMonitorResources();
-        if (destroyed) return;
-        const limits = snap?.limits || currentState.config.resourceLimits || {};
-        summaryEl.textContent = `告警阈值：内存 ${limits.maxRssMb || 512} MB · CPU ${limits.maxCpuPercent || 90}% · 无响应 ${Math.round((limits.heartbeatTimeoutMs || 15000) / 1000)} 秒`;
-        listEl.innerHTML = '';
-
-        const items = Array.isArray(snap?.apps) ? snap.apps : [];
-        if (items.length === 0) {
-          listEl.appendChild(createEl('div', 'perm-tree-empty', '当前没有正在运行本地后台或上报心跳的应用'));
-          return;
-        }
-
-        for (const item of items) {
-          const app = currentState.apps.find((a) => a.id === item.appId);
-          const appName = app?.manifest?.name || item.appId;
-          const isUnresponsive = Boolean(item.heartbeat?.unresponsive);
-          const isOverLimit = Boolean(item.backend?.overLimit);
-
-          const card = createEl('div', 'settings-subcard');
-          if (isUnresponsive || isOverLimit) card.classList.add('settings-subcard--alert');
-
-          const rowTop = createEl('div', 'settings-subcard-top');
-          rowTop.appendChild(createEl('span', 'settings-subcard-title', appName));
-
-          const badges = createEl('div', 'settings-badge-row');
-          if (item.heartbeat) {
-            badges.appendChild(
-              createEl(
-                'span',
-                isUnresponsive ? 'perm-alert-badge' : 'perm-ok-badge',
-                isUnresponsive ? '页面无响应' : '心跳正常'
-              )
-            );
-          }
-          if (item.backend) {
-            badges.appendChild(
-              createEl(
-                'span',
-                isOverLimit ? 'perm-alert-badge' : 'perm-count-pill',
-                `后台 PID ${item.backend.pid} · ${item.backend.rssMb} MB · CPU ${item.backend.cpuPercent}%`
-              )
-            );
-          }
-          rowTop.appendChild(badges);
-          card.appendChild(rowTop);
-
-          const actionRow = createEl('div', 'settings-inline-form');
-          const killBtn = createEl('button', 'perm-btn perm-btn--danger', '强行结束');
-          killBtn.type = 'button';
-          killBtn.addEventListener('click', async () => {
-            try {
-              await client.forceKillApp(item.appId);
-              showToast(`已强行结束“${appName}”`);
-              loadMonitor();
-            } catch (err) {
-              showToast(err.message || '强行结束失败', true);
-            }
-          });
-          actionRow.appendChild(killBtn);
-          card.appendChild(actionRow);
-
-          listEl.appendChild(card);
-        }
+        cachedMonitorSnap = snap;
+        renderMonitorSnap(snap);
       } catch (err) {
         if (!destroyed) {
           summaryEl.textContent = err.message || '资源监控暂不可用';
@@ -1115,7 +1228,11 @@ export function createSettingsView({
     }
 
     refreshBtn.addEventListener('click', loadMonitor);
-    loadMonitor();
+    if (cachedMonitorSnap) {
+      renderMonitorSnap(cachedMonitorSnap);
+    } else {
+      loadMonitor();
+    }
 
     sec.appendChild(body);
     root.appendChild(sec);
@@ -1152,6 +1269,7 @@ export function createSettingsView({
     exportBtn.addEventListener('click', async () => {
       exportBtn.disabled = true;
       try {
+        await onBeforeBackup?.('export');
         const res = await client.exportBackupDownload({ includeCache });
         if (res?.blob) {
           triggerBlobDownload(res.blob, res.fileName);
@@ -1200,13 +1318,31 @@ export function createSettingsView({
       const file = fileInput.files?.[0];
       fileInput.value = '';
       if (!file) return;
+      const strategy = strategySelect.value;
+      if (strategy === 'overwrite') {
+        const msg = '覆盖恢复会先备份现网数据，再用备份包完整替换当前已安装应用、便签/音乐/红果数据、权限与手机设置；若写入途中失败将自动回滚。是否继续？';
+        const confirmed = typeof confirmAction === 'function'
+          ? await confirmAction({
+              title: '确认覆盖恢复整机数据',
+              message: msg,
+              danger: true,
+              confirmText: '确认覆盖恢复',
+            })
+          : typeof window.confirm === 'function'
+            ? window.confirm(msg)
+            : true;
+        if (!confirmed) {
+          return;
+        }
+      }
       importBtn.disabled = true;
       try {
+        await onBeforeBackup?.('import', { strategy });
         const buf = await file.arrayBuffer();
         const zipBase64 = arrayBufferToBase64(buf);
         const res = await client.importBackup({
           zipBase64,
-          strategy: strategySelect.value,
+          strategy,
         });
         statusEl.textContent = `导入完成：恢复 ${res?.restoredCount ?? res?.restoredFiles?.length ?? 0} 个文件，跳过 ${res?.skippedCount ?? res?.skippedFiles?.length ?? 0} 个文件。`;
         const [freshCfg, freshApps] = await Promise.all([
@@ -1410,16 +1546,13 @@ export function createSettingsView({
 
     const root = createEl('div', 'settings-view');
 
-    const header = createEl('div', 'settings-header');
-    header.appendChild(createEl('h2', 'settings-title', '小手机设置'));
-    root.appendChild(header);
-
     toastSlotEl = createEl('div', 'settings-toast-slot');
     root.appendChild(toastSlotEl);
     syncToastDom();
 
     renderDefaultRulesSection(root);
     renderSystemControlsSection(root);
+    renderBundledUpdatesSection(root);
     renderAppsSection(root);
     renderCacheSection(root);
     renderResourceMonitorSection(root);
@@ -1460,6 +1593,8 @@ export function createSettingsView({
       }
       if (Array.isArray(nextState.apps)) {
         currentState.apps = nextState.apps;
+        cachedCacheStats = null;
+        cachedBundledApps = null;
       }
       if (nextState.desktopLayout !== undefined) {
         currentState.desktopLayout = nextState.desktopLayout;

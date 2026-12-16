@@ -97,6 +97,8 @@ export async function createPhoneRuntime({
       dataDir: resolvedDataDir,
       appManager,
       permissionEngine,
+      storageManager,
+      configStore,
       sseBus,
       getHostUrl,
     });
@@ -117,6 +119,8 @@ export async function createPhoneRuntime({
           dataDir: resolvedDataDir,
           appManager,
           permissionEngine,
+          storageManager,
+          configStore,
         });
 
   if (resourceMonitor === undefined) {
@@ -141,6 +145,25 @@ export async function createPhoneRuntime({
           storageManager,
           permissionEngine,
           appManager,
+          hooks: {
+            async onBeforeImport() {
+              if (backendHost?.stopAll) {
+                await backendHost.stopAll();
+              }
+              if (activeBridge?.unregisterQuickButtons) {
+                await activeBridge.unregisterQuickButtons().catch(() => {});
+              }
+              if (activeBridge?.unregisterTools) {
+                await activeBridge.unregisterTools().catch(() => {});
+              }
+            },
+            async onAfterImport() {
+              const apps = appManager.listApps({ includeCache: false });
+              for (const app of apps) {
+                resourceMonitor?.untrack?.(app.id);
+              }
+            },
+          },
         });
 
   const resolvedExtensions = {
@@ -262,12 +285,33 @@ export function createPhoneServer({
       host,
       url: serverUrl,
       dataDir: runtime.dataDir,
+      appManager: runtime.appManager,
       extensions: runtime.extensions,
       close,
     };
   }
 
   return { start };
+}
+
+async function seedBundledAppsOnceForCli(appManager, dataDir) {
+  const markerPath = path.join(dataDir, '.bundled-apps-seeded');
+  if (fs.existsSync(markerPath)) return;
+  const existing = appManager.listApps({ includeCache: false });
+  if (existing.length === 0) {
+    for (const appId of ['note-book', 'music', 'hongguo']) {
+      const sourcePath = path.join(PROJECT_ROOT, 'apps', appId);
+      if (fs.existsSync(path.join(sourcePath, 'manifest.json'))) {
+        try {
+          await appManager.installApp({ sourcePath });
+        } catch {
+          // ignore single seed error
+        }
+      }
+    }
+  }
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(markerPath, new Date().toISOString() + '\n', 'utf8');
 }
 
 function parseCliArgs(argv) {
@@ -307,6 +351,7 @@ if (isDirectCliExecution()) {
   const opts = parseCliArgs(process.argv.slice(2));
   const phoneServer = createPhoneServer(opts);
   const instance = await phoneServer.start();
+  await seedBundledAppsOnceForCli(instance.appManager, instance.dataDir);
   console.log(
     `[DSH Phone] 服务已启动: ${instance.url} (mode=${opts.preview ? 'preview' : 'standard'}, dataDir=${instance.dataDir})`
   );

@@ -54,19 +54,23 @@ async function fetchText(url, options = {}) {
 
 async function fetchJson(url, options = {}) {
   const body = await fetchText(url, options);
-  let parsed = body;
+  const trimmed = String(body || '').trim();
   try {
-    parsed = JSON.parse(body);
+    const parsed = JSON.parse(trimmed);
+    if (typeof parsed === 'string') {
+      return JSON.parse(parsed);
+    }
+    return parsed;
   } catch {
+    // 有的接口回 JSONP（callback({...})），剥掉外壳再解析
+    const start = trimmed.indexOf('(');
+    const end = trimmed.lastIndexOf(')');
+    if (start >= 0 && end > start) {
+      const inner = trimmed.slice(start + 1, end).replace(/;\s*$/, '');
+      return JSON.parse(inner);
+    }
     throw new Error('接口没有返回 JSON');
   }
-  // 有的接口回 JSONP（callback({...})），剥掉外壳再试一次
-  if (typeof parsed === 'string') {
-    const start = body.indexOf('(');
-    const end = body.lastIndexOf(')');
-    if (start >= 0 && end > start) parsed = JSON.parse(body.slice(start + 1, end));
-  }
-  return parsed;
 }
 
 function mapQqSong(item) {

@@ -20,7 +20,7 @@
 确保已经打开过一次 DeepSeek Harness Desktop（初始化好 `desktop` profile），然后**先完全退出桌面端**，在终端运行：
 
 ```bash
-dsh plugin --profile desktop add "G:\DSH 插件开发\phone"
+dsh plugin --profile desktop add "G:\DSH 插件开发\dsh-phone"
 ```
 
 > 若想开发期实时热改代码而不每次重新拷贝，可改用软链或更新安装；卸载时执行：
@@ -34,7 +34,7 @@ dsh plugin --profile desktop add "G:\DSH 插件开发\phone"
 
 - `cordis.patch.yml`：向 DSH profile 插入 `dsh-phone` 插件行（由 `package.json` 的 `dsh.bundle.patch` 声明）。
 - `main` / `exports["."]` -> `./adapters/dsh-plugin-entry.js`（ESM Cordis 后端入口，DSH Node 24 原生支持）。
-- `exports["./client"]` -> `./adapters/dsh-client-entry.js`（由 `package.json` 的 `dsh.client` 声明 `platform: "web"`）。
+- `exports["./client"]` -> `./adapters/dsh-client-entry.js`（由 `package.json` 的 `dsh.client` 声明 `platform: "web"`，内置 Windows 风格标题栏拖动、八向边缘缩放、双击最大化/还原、防飞出屏幕夹紧与非全屏不遮罩主对话的窗口管理）。
 - `ctx.webServer.register({ kind: 'prefix', path: '/dsh-phone', handler })`：小手机所有页面与 `/api/*`、SSE 统一挂载在 `/dsh-phone/*` 前缀下，**直接复用 DSH 主监听端口，无需另开外部监听端口**；前端界面嵌入地址为 `/dsh-phone/index.html?embedded=1`。
 
 ---
@@ -49,7 +49,9 @@ dsh plugin --profile desktop add "G:\DSH 插件开发\phone"
    <DSH_HOME>/plugin-data/dsh-phone
    （Windows 默认：C:\Users\<用户名>\.dsh\plugin-data\dsh-phone）
    ```
-3. 仅在本地 `npm run preview` 调试模式下，默认落在仓库内 `phone/data/`。
+3. 仅在本地 `npm run preview` 调试模式下，默认落在仓库内 `dsh-phone/data/`。
+
+缓存目录优先级：`DSH_PHONE_CACHE_DIR` -> `<dataDir>/cache`（并向托管应用后端下发 `DSH_PHONE_CACHE_DIR` 与 `DSH_PHONE_CACHE_LIMIT_BYTES`），由小手机统一统计、按配额清理，并在“不含缓存”的整机搬家导出中排除。
 
 因为用户数据彻底放在 `node_modules/dsh-phone` 外面，里面包含：
 - `config.json`（手机设置、默认权限规则、总音量、多任务上限、缓存上限、资源阈值）
@@ -58,7 +60,7 @@ dsh plugin --profile desktop add "G:\DSH 插件开发\phone"
 - `permissions/<appId>.json`（各应用热开关与 `promptAfterDeny` 开关）
 - `apps-installed/<appId>/`（已装应用副本）
 - `storage/<appId>/`（应用私有 KV/文件/本地后台数据）
-- `cache/<appId>/`（可随时清理的临时缓存）
+- `cache/<appId>/`（可随时清理的临时缓存，含红果的封面与片源缓存）
 - `backups/`（整机搬家导出暂存）
 
 ---
@@ -103,13 +105,14 @@ npm run preview
 3. **验证通过标准**：所有应用无需改一行代码，原有便签、收藏、窗口记忆全都在。
 
 ### 场景 2：小手机插件自身升级
-1. 运行 `dsh plugin --profile desktop add "G:\DSH 插件开发\phone"`（覆盖新版插件包）。
+1. 运行 `dsh plugin --profile desktop add "G:\DSH 插件开发\dsh-phone"`（覆盖新版插件包）。
 2. 重启 DSH 并打开小手机与设置页。
 3. **验证通过标准**：`<DSH_HOME>/plugin-data/dsh-phone` 里的已装应用、桌面文件夹、权限热开关、窗口记忆完好无损。
 
-### 场景 3：单个应用覆盖升级
-1. 在小手机内用同一 `id` 的新版 `.dshphone` 覆盖安装旧版应用。
-2. **验证通过标准**：旧进程平滑重启、代码变为新版，私有存储/已有权限/窗口记忆一条不丢，新增权限按默认规则补齐。
+### 场景 3：单个应用覆盖升级与内置应用手动升级
+1. 第三方或自定义 `.dshphone` 包：在小手机内用同一 `id` 的新版 `.dshphone` 覆盖安装旧版应用（保留旧权限选择与 `promptAfterDeny` 开关，新增权限按默认规则补齐）。
+2. 内置应用（便签、音乐、红果）：全新环境首次启动会自动预装；如果已有旧版副本，为避免静默覆盖用户或开发者自己改过的应用源码，启动时**不会**自动覆盖。可在 **设置 -> 应用与系统更新 -> 内置应用保数据更新** 中一键检查并手动升级到仓库内置版本。
+3. **验证通过标准**：旧进程平滑重启、代码变为新版，私有存储/已有权限/窗口记忆一条不丢，新增权限按默认规则补齐。
 
 ---
 
@@ -117,6 +120,6 @@ npm run preview
 
 - [ ] 仓库根目录执行 `npm test` 全部通过（0 失败、0 跳过）。
 - [ ] `npm pack --dry-run` 确认包含 `cordis.patch.yml`、`icon.svg`、`adapters/`、`apps/`、`config/`、`sdk/`、`server/`、`tools/`、`web/`，且不含 `data/`、`.codegraph/`。
-- [ ] `dsh plugin --profile desktop add "G:\DSH 插件开发\phone"` 安装零报错，重启桌面端后右下角出现圆形入口按钮并可弹出/收起小手机。
+- [ ] `dsh plugin --profile desktop add "G:\DSH 插件开发\dsh-phone"` 安装零报错，重启桌面端后右下角出现圆形入口按钮并可弹出/收起小手机。
 - [ ] 三档窗口形态切换、四边四角自由缩放、三层下拉权限与热开关、总音量 × 单应用音量实时控制全部正常。
 - [ ] 卸载测试应用后，`apps-installed/<id>`、`storage/<id>`、`cache/<id>`、`permissions/<id>.json`、`window-state.json` 对应项和托管后台进程彻底清零。

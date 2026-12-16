@@ -91,6 +91,33 @@ export function readJsonSafe(filePath, fallback = null) {
 }
 
 /**
+ * Strictly read and parse a JSON file: returns `{ exists: false, data: undefined }` if missing,
+ * or throws `STORAGE_CORRUPTED` / `STORAGE_READ_ERROR` if present on disk but unreadable/invalid JSON.
+ */
+export function readJsonStrict(filePath) {
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { exists: false, data: undefined };
+    }
+    const readErr = new Error(`读取存储文件失败：${err?.message || filePath}`);
+    readErr.code = 'STORAGE_READ_ERROR';
+    readErr.statusCode = 500;
+    throw readErr;
+  }
+  try {
+    return { exists: true, data: JSON.parse(raw) };
+  } catch (err) {
+    const parseErr = new Error(`存储文件 JSON 已损坏：${err?.message || filePath}`);
+    parseErr.code = 'STORAGE_CORRUPTED';
+    parseErr.statusCode = 500;
+    throw parseErr;
+  }
+}
+
+/**
  * Atomically write JSON by staging a temporary file in the same directory and renaming.
  */
 export function writeJsonAtomic(filePath, data) {
@@ -103,7 +130,28 @@ export function writeJsonAtomic(filePath, data) {
 
   try {
     fs.writeFileSync(tmpPath, payload, 'utf8');
-    fs.renameSync(tmpPath, filePath);
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (err?.code !== 'EPERM' && err?.code !== 'EBUSY' && err?.code !== 'EACCES') {
+          throw err;
+        }
+        // Brief busy-wait fallback for transient Windows file locks.
+        const waitUntil = Date.now() + 15 * (attempt + 1);
+        while (Date.now() < waitUntil) {
+          // spin briefly
+        }
+      }
+    }
+    if (lastErr) {
+      fs.copyFileSync(tmpPath, filePath);
+      fs.unlinkSync(tmpPath);
+    }
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) {

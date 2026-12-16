@@ -116,7 +116,7 @@ function getStatusCodeForError(err) {
 }
 
 function sendJson(res, statusCode, data) {
-  if (res.writableEnded) return;
+  if (res.headersSent || res.writableEnded) return;
   const body = JSON.stringify(data);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -139,6 +139,8 @@ function sendError(res, err, fallbackCode = 'INTERNAL_ERROR') {
   if (err?.permissionId) payload.error.permissionId = err.permissionId;
   if (err?.details !== undefined) payload.error.details = err.details;
   if (err?.module) payload.error.module = err.module;
+  if (err?.backupDir) payload.error.backupDir = err.backupDir;
+  if (err?.rollbackFailures) payload.error.rollbackFailures = err.rollbackFailures;
   sendJson(res, status, payload);
 }
 
@@ -182,7 +184,7 @@ async function readJsonBody(req) {
   }
 }
 
-async function serveStaticFile(res, filePath, extraHeaders = {}) {
+async function serveStaticFile(res, filePath, extraHeaders = {}, method = 'GET') {
   let stat;
   try {
     stat = await fs.stat(filePath);
@@ -193,13 +195,18 @@ async function serveStaticFile(res, filePath, extraHeaders = {}) {
 
   const ext = path.extname(filePath).toLowerCase();
   const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-  const content = await fs.readFile(filePath);
-  res.writeHead(200, {
+  const headers = {
     'Content-Type': contentType,
-    'Content-Length': content.length,
+    'Content-Length': stat.size,
     'X-Content-Type-Options': 'nosniff',
     ...extraHeaders,
-  });
+  };
+  res.writeHead(200, headers);
+  if (method === 'HEAD') {
+    res.end();
+    return true;
+  }
+  const content = await fs.readFile(filePath);
   res.end(content);
   return true;
 }
@@ -230,17 +237,60 @@ export function createRouter({
   extensions = {},
   preview = false,
 } = {}) {
-  const appVolumes = new Map();
   const pickedHandles = new Map();
   const saveTokens = new Map();
+  const TEMP_HANDLE_TTL_MS = 30 * 60 * 1000;
   let mockClipboardText = '';
 
-  function getAppVolumeEntry(appId) {
-    return appVolumes.get(appId) || { volume: 1, muted: false };
+  function pruneTempHandles() {
+    const cutoff = Date.now() - TEMP_HANDLE_TTL_MS;
+    for (const [k, v] of pickedHandles.entries()) {
+      if ((v.createdAt || 0) < cutoff) pickedHandles.delete(k);
+    }
+    for (const [k, v] of saveTokens.entries()) {
+      if ((v.createdAt || 0) < cutoff) saveTokens.delete(k);
+    }
   }
 
-  async function requireApp(appId) {
-    const app = await appManager.getApp(appId);
+  function clearAppHandles(appId) {
+    for (const [handle, info] of pickedHandles.entries()) {
+      if (info.appId === appId) pickedHandles.delete(handle);
+    }
+    for (const [token, info] of saveTokens.entries()) {
+      if (info.appId === appId) saveTokens.delete(token);
+    }
+  }
+
+  function extractGrantToken(req, urlObj) {
+    const headerVal = req?.headers?.['x-dsh-perm-grant'];
+    if (typeof headerVal === 'string' && headerVal.trim()) return headerVal.trim();
+    const queryVal = urlObj?.searchParams?.get('_permGrant');
+    if (typeof queryVal === 'string' && queryVal.trim()) return queryVal.trim();
+    return null;
+  }
+
+  function getAppVolumeEntry(appId) {
+    if (storageManager?.getAppVolume) {
+      return storageManager.getAppVolume(appId);
+    }
+    return { volume: 1, muted: false };
+  }
+
+  async function enforcePermissionSideEffects(appId, permStateMap = {}) {
+    if (!permStateMap || typeof permStateMap !== 'object') return;
+    if (Object.hasOwn(permStateMap, 'system.localBackend') && permStateMap['system.localBackend'] !== 'allow') {
+      await extensions?.backendHost?.stop?.(appId).catch(() => {});
+    }
+    if (Object.hasOwn(permStateMap, 'dsh.quickButton') && permStateMap['dsh.quickButton'] !== 'allow') {
+      await bridge?.unregisterQuickButtons?.(appId)?.catch?.(() => {});
+    }
+    if (Object.hasOwn(permStateMap, 'dsh.registerTool') && permStateMap['dsh.registerTool'] !== 'allow') {
+      await bridge?.unregisterTools?.(appId)?.catch?.(() => {});
+    }
+  }
+
+  async function requireApp(appId, { includeCache = false } = {}) {
+    const app = await appManager.getApp(appId, { includeCache });
     if (!app) {
       const err = new Error(`应用不存在: ${appId}`);
       err.code = 'APP_NOT_FOUND';
@@ -250,11 +300,15 @@ export function createRouter({
     return app;
   }
 
-  async function requirePermission(appId, manifest, permissionId) {
-    const res = await permissionEngine.checkPermission(appId, manifest, permissionId);
+  async function requirePermission(appId, manifest, permissionId, req = null, urlObj = null) {
+    const grantToken = extractGrantToken(req, urlObj);
+    const res = await permissionEngine.checkPermission(appId, manifest, permissionId, {
+      grantToken,
+      consumeGrant: true,
+    });
     if (!res?.allowed) {
       const err = new Error(res?.message || `权限未授权: ${permissionId}`);
-      err.code = res?.code || (res?.state === 'deny' ? 'PERMISSION_DENIED' : 'PERMISSION_DENIED');
+      err.code = res?.code || 'PERMISSION_DENIED';
       err.statusCode = 403;
       err.permissionId = permissionId;
       err.details = res;
@@ -273,7 +327,7 @@ export function createRouter({
         res.writeHead(204, {
           'Access-Control-Allow-Origin': '*',
           'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type,Authorization,x-dsh-ipc-token,x-file-name',
+          'Access-Control-Allow-Headers': 'Content-Type,Authorization,x-dsh-ipc-token,x-file-name,x-file-mime,x-dsh-perm-grant',
         });
         res.end();
         return;
@@ -417,27 +471,61 @@ export function createRouter({
         }
       }
 
+      if (pathname === '/api/dsh/quick-buttons/temporary' && method === 'DELETE') {
+        const result = (await bridge?.unregisterQuickButtons?.(null, null, { temporaryOnly: true })) || {
+          unregistered: true,
+        };
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
       // 4. 应用集合操作
       if (method === 'GET' && pathname === '/api/apps') {
-        const rawApps = await appManager.listApps();
+        const rawApps = await appManager.listApps({ includeCache: true });
         const apps = await Promise.all(
           rawApps.map(async (app) => {
-            const windowState = await storageManager.getWindowState(app.id);
-            const permissions = await permissionEngine.getAppPermissions(app.id, app.manifest);
             const volume = getAppVolumeEntry(app.id);
             const backendStatus = extensions?.backendHost?.getStatus
               ? await extensions.backendHost.getStatus(app.id)
               : null;
             return {
               ...app,
-              windowState,
-              permissions,
               volume,
               backendStatus,
             };
           })
         );
         sendJson(res, 200, { ok: true, apps });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/apps/bundled') {
+        const items = appManager.listBundledUpdates ? appManager.listBundledUpdates() : [];
+        sendJson(res, 200, { ok: true, items, apps: items });
+        return;
+      }
+
+      if (pathname.startsWith('/api/apps/bundled/') && pathname.endsWith('/upgrade') && method === 'POST') {
+        const segments = parseUrlSegments(pathname);
+        const targetId = segments[3];
+        const items = appManager.listBundledUpdates ? appManager.listBundledUpdates() : [];
+        const match = items.find((item) => item.id === targetId);
+        if (!match) {
+          sendError(res, { code: 'APP_NOT_FOUND', statusCode: 404, message: `未找到内置应用: ${targetId}` });
+          return;
+        }
+        const installed = await appManager.installApp({ sourcePath: match.sourcePath });
+        sseBus?.emit('app.installed', {
+          appId: installed.id,
+          app: installed,
+          isUpgrade: Boolean(installed.isUpgrade),
+        });
+        sendJson(res, 200, {
+          ok: true,
+          app: installed,
+          permissions: installed.permissions,
+          isUpgrade: Boolean(installed.isUpgrade),
+        });
         return;
       }
 
@@ -462,12 +550,13 @@ export function createRouter({
         }
         const installed = await appManager.installApp(installInput);
         const appId = installed?.id || installed?.app?.id || installed?.manifest?.id;
-        const app = installed?.app || (appId ? await appManager.getApp(appId) : installed);
+        const app = installed?.app || (appId ? await appManager.getApp(appId, { includeCache: true }) : installed);
         const permissions =
           installed?.permissions ||
           (app ? await permissionEngine.getAppPermissions(app.id, app.manifest) : null);
-        sseBus?.emit('app.installed', { appId: app?.id || appId, app });
-        sendJson(res, 200, { ok: true, app, permissions });
+        const isUpgrade = Boolean(installed?.isUpgrade);
+        sseBus?.emit('app.installed', { appId: app?.id || appId, app, isUpgrade });
+        sendJson(res, 200, { ok: true, app, permissions, isUpgrade });
         return;
       }
 
@@ -551,7 +640,20 @@ export function createRouter({
           const strategy = body?.strategy || 'merge';
           result = await extensions.backupManager.importBackup(body, { strategy });
         }
-        sseBus?.emit('config.changed', { backupImported: true, strategy: result.strategy });
+        pickedHandles.clear();
+        saveTokens.clear();
+        const freshConfig = await configStore.get();
+        const freshLayout = (await configStore.getDesktopLayout?.()) ?? null;
+        sseBus?.emit('backup.imported', {
+          strategy: result.strategy,
+          restoredCount: result.restoredCount,
+        });
+        sseBus?.emit('config.changed', {
+          backupImported: true,
+          strategy: result.strategy,
+          config: freshConfig,
+          ...(freshLayout ? { desktopLayout: freshLayout } : {}),
+        });
         sendJson(res, 200, { ok: true, ...result });
         return;
       }
@@ -597,15 +699,11 @@ export function createRouter({
 
         // GET /api/apps/:id
         if (sub.length === 0 && method === 'GET') {
-          const app = await requireApp(appId);
-          const windowState = await storageManager.getWindowState(appId);
-          const permissions = await permissionEngine.getAppPermissions(appId, app.manifest);
+          const app = await requireApp(appId, { includeCache: true });
           sendJson(res, 200, {
             ok: true,
             app: {
               ...app,
-              windowState,
-              permissions,
               volume: getAppVolumeEntry(appId),
             },
           });
@@ -615,11 +713,10 @@ export function createRouter({
         // DELETE /api/apps/:id
         if (sub.length === 0 && method === 'DELETE') {
           await requireApp(appId);
+          await bridge?.unregisterQuickButtons?.(appId)?.catch?.(() => {});
+          await bridge?.unregisterTools?.(appId)?.catch?.(() => {});
           await appManager.uninstallApp(appId);
-          appVolumes.delete(appId);
-          for (const [handle, info] of pickedHandles.entries()) {
-            if (info.appId === appId) pickedHandles.delete(handle);
-          }
+          clearAppHandles(appId);
           sseBus?.emit('app.uninstalled', { appId });
           sendJson(res, 200, { ok: true, appId, uninstalled: true });
           return;
@@ -639,14 +736,16 @@ export function createRouter({
           await requireApp(appId);
           const body = await readJsonBody(req);
           const current = getAppVolumeEntry(appId);
-          const next = {
+          const nextPatch = {
             volume:
               typeof body.volume === 'number' && Number.isFinite(body.volume)
                 ? Math.min(1, Math.max(0, body.volume))
                 : current.volume,
             muted: typeof body.muted === 'boolean' ? body.muted : current.muted,
           };
-          appVolumes.set(appId, next);
+          const next = storageManager?.setAppVolume
+            ? storageManager.setAppVolume(appId, nextPatch)
+            : nextPatch;
           const cfg = await configStore.get();
           const masterVolume = typeof cfg?.masterVolume === 'number' ? cfg.masterVolume : 1;
           const masterMuted = Boolean(cfg?.masterMuted);
@@ -674,8 +773,38 @@ export function createRouter({
           }
           if (sub.length === 1 && method === 'PATCH') {
             const patch = await readJsonBody(req);
+            const changedPermissions = {};
+            if (patch?.permissions && typeof patch.permissions === 'object' && !Array.isArray(patch.permissions)) {
+              for (const [k, v] of Object.entries(patch.permissions)) {
+                if (v === 'allow' || v === 'ask' || v === 'deny') {
+                  changedPermissions[k] = v;
+                }
+              }
+            } else if (typeof patch?.permissionId === 'string') {
+              if (patch.state === 'allow' || patch.state === 'ask' || patch.state === 'deny') {
+                changedPermissions[patch.permissionId] = patch.state;
+              }
+            } else if (patch && typeof patch === 'object') {
+              for (const [k, v] of Object.entries(patch)) {
+                if (k === 'permissions' || k === 'promptAfterDeny' || k === 'promptAfterDenyDefault') continue;
+                if (v === 'allow' || v === 'ask' || v === 'deny') {
+                  changedPermissions[k] = v;
+                }
+              }
+            }
             const permissions = await permissionEngine.updateAppPermissions(appId, app.manifest, patch);
-            sseBus?.emit('permission.changed', { appId, permissions, patch });
+            for (const permId of Object.keys(changedPermissions)) {
+              if (Object.hasOwn(permissions.permissions || {}, permId)) {
+                changedPermissions[permId] = permissions.permissions[permId];
+              }
+            }
+            await enforcePermissionSideEffects(appId, changedPermissions);
+            sseBus?.emit('permission.changed', {
+              appId,
+              permissions,
+              changedPermissions,
+              promptAfterDeny: permissions.promptAfterDeny,
+            });
             sendJson(res, 200, { ok: true, appId, permissions });
             return;
           }
@@ -694,18 +823,37 @@ export function createRouter({
                 permissionId,
                 body.decision
               );
-              sseBus?.emit('permission.changed', { appId, permissionId, result });
+              const isOnce = body.decision === 'allow_once' || body.decision === 'once';
+              if (!isOnce) {
+                await enforcePermissionSideEffects(appId, { [permissionId]: result.state });
+                const latestPerms = await permissionEngine.getAppPermissions(appId, app.manifest);
+                sseBus?.emit('permission.changed', {
+                  appId,
+                  permissionId,
+                  result,
+                  permissions: latestPerms,
+                  changedPermissions: { [permissionId]: result.state },
+                });
+              }
             } else {
               result = await permissionEngine.checkPermission(appId, app.manifest, permissionId);
             }
             sendJson(res, 200, { ok: true, appId, permissionId, ...result });
             return;
           }
+          if (sub.length === 2 && sub[1] === 'grants' && method === 'DELETE') {
+            await requireApp(appId);
+            const permissionId = urlObj.searchParams.get('permissionId') || null;
+            permissionEngine.clearAppOneTimeGrants?.(appId, permissionId);
+            sendJson(res, 200, { ok: true, appId, cleared: true });
+            return;
+          }
         }
 
         // 私有存储 KV
         if (sub[0] === 'storage') {
-          await requireApp(appId);
+          const app = await requireApp(appId);
+          await requirePermission(appId, app.manifest, 'storage.private', req, urlObj);
           if (sub.length === 1 && method === 'GET') {
             const keys = await storageManager.listKeys(appId);
             sendJson(res, 200, { ok: true, appId, keys });
@@ -742,7 +890,8 @@ export function createRouter({
 
         // 私有文件空间
         if (sub[0] === 'files') {
-          await requireApp(appId);
+          const app = await requireApp(appId);
+          await requirePermission(appId, app.manifest, 'storage.private', req, urlObj);
           const relPath = sub.slice(1).join('/');
           if (method === 'GET') {
             const isListRequest =
@@ -833,17 +982,27 @@ export function createRouter({
           }
         }
 
-        // 心跳上报与强杀
-        if (sub.length === 1 && sub[0] === 'heartbeat' && method === 'POST') {
+        // 心跳上报、注销与强杀
+        if (sub[0] === 'heartbeat') {
           await requireApp(appId);
-          if (!extensions?.resourceMonitor?.recordHeartbeat) {
-            sendNotImplemented(res, 'resourceMonitor');
+          if (
+            (sub.length === 1 && method === 'DELETE') ||
+            (sub.length === 2 && sub[1] === 'untrack' && method === 'POST')
+          ) {
+            extensions?.resourceMonitor?.untrack?.(appId);
+            sendJson(res, 200, { ok: true, appId, untracked: true });
             return;
           }
-          const body = await readJsonBody(req);
-          const result = extensions.resourceMonitor.recordHeartbeat(appId, body?.ts);
-          sendJson(res, 200, { ok: true, ...result });
-          return;
+          if (sub.length === 1 && method === 'POST') {
+            if (!extensions?.resourceMonitor?.recordHeartbeat) {
+              sendNotImplemented(res, 'resourceMonitor');
+              return;
+            }
+            const body = await readJsonBody(req);
+            const result = extensions.resourceMonitor.recordHeartbeat(appId, body?.ts);
+            sendJson(res, 200, { ok: true, ...result });
+            return;
+          }
         }
 
         if (sub.length === 1 && sub[0] === 'kill' && method === 'POST') {
@@ -864,10 +1023,14 @@ export function createRouter({
 
         // 单文件与剪贴板中转
         if (sub[0] === 'bridge') {
+          pruneTempHandles();
           const app = await requireApp(appId);
+          const cacheLimitBytes = storageManager.getCacheLimitBytes
+            ? storageManager.getCacheLimitBytes(appId, configStore)
+            : null;
           if (sub[1] === 'file-pick') {
             if (method === 'POST') {
-              await requirePermission(appId, app.manifest, 'files.pickSingle');
+              await requirePermission(appId, app.manifest, 'files.pickSingle', req, urlObj);
               const contentType = String(req.headers['content-type'] || '').toLowerCase();
               const handle = `pick_${crypto.randomBytes(8).toString('hex')}`;
 
@@ -881,8 +1044,11 @@ export function createRouter({
                 const targetPath = safeResolveUnder(path.join(dataDir, 'cache', appId), relCachePath);
                 await fs.mkdir(path.dirname(targetPath), { recursive: true });
                 await pipeline(req, fsSync.createWriteStream(targetPath));
+                if (cacheLimitBytes && storageManager.enforceCacheQuota) {
+                  storageManager.enforceCacheQuota(appId, cacheLimitBytes, { keepFilePath: targetPath });
+                }
                 const stat = await fs.stat(targetPath);
-                pickedHandles.set(handle, { appId, name, mime, size: stat.size, relCachePath });
+                pickedHandles.set(handle, { appId, name, mime, size: stat.size, relCachePath, createdAt: Date.now() });
                 sendJson(res, 200, { ok: true, handle, name, size: stat.size, mime });
                 return;
               }
@@ -900,13 +1066,13 @@ export function createRouter({
                 return;
               }
               const relCachePath = `picked/${handle}_${name}`;
-              await storageManager.writeCacheFile(appId, relCachePath, buf);
-              pickedHandles.set(handle, { appId, name, mime, size: buf.length, relCachePath });
+              await storageManager.writeCacheFile(appId, relCachePath, buf, { limitBytes: cacheLimitBytes });
+              pickedHandles.set(handle, { appId, name, mime, size: buf.length, relCachePath, createdAt: Date.now() });
               sendJson(res, 200, { ok: true, handle, name, size: buf.length, mime });
               return;
             }
             if (method === 'GET' && sub[2]) {
-              await requirePermission(appId, app.manifest, 'files.pickSingle');
+              await requirePermission(appId, app.manifest, 'files.pickSingle', req, urlObj);
               const record = pickedHandles.get(sub[2]);
               if (!record || record.appId !== appId) {
                 sendError(res, { code: 'NOT_FOUND', statusCode: 404, message: '文件句柄不存在或已失效' });
@@ -926,7 +1092,7 @@ export function createRouter({
 
           if (sub[1] === 'file-save') {
             if (method === 'POST') {
-              await requirePermission(appId, app.manifest, 'files.saveSingle');
+              await requirePermission(appId, app.manifest, 'files.saveSingle', req, urlObj);
               const contentType = String(req.headers['content-type'] || '').toLowerCase();
               const token = `save_${crypto.randomBytes(8).toString('hex')}`;
               let suggestedName;
@@ -942,6 +1108,9 @@ export function createRouter({
                 const targetPath = safeResolveUnder(path.join(dataDir, 'cache', appId), relCachePath);
                 await fs.mkdir(path.dirname(targetPath), { recursive: true });
                 await pipeline(req, fsSync.createWriteStream(targetPath));
+                if (cacheLimitBytes && storageManager.enforceCacheQuota) {
+                  storageManager.enforceCacheQuota(appId, cacheLimitBytes, { keepFilePath: targetPath });
+                }
                 size = (await fs.stat(targetPath)).size;
               } else {
                 const body = await readJsonBody(req);
@@ -949,7 +1118,7 @@ export function createRouter({
                 const encoding = body?.encoding === 'base64' ? 'base64' : 'utf8';
                 const buf = Buffer.from(String(body?.content ?? ''), encoding);
                 relCachePath = `exports/${token}_${suggestedName}`;
-                await storageManager.writeCacheFile(appId, relCachePath, buf);
+                await storageManager.writeCacheFile(appId, relCachePath, buf, { limitBytes: cacheLimitBytes });
                 size = buf.length;
               }
 
@@ -985,7 +1154,7 @@ export function createRouter({
             const body = await readJsonBody(req);
             const action = body?.action || (body?.text !== undefined ? 'write' : 'read');
             if (action === 'write') {
-              await requirePermission(appId, app.manifest, 'clipboard.write');
+              await requirePermission(appId, app.manifest, 'clipboard.write', req, urlObj);
               mockClipboardText = String(body?.text ?? '');
               if (bridge?.writeClipboard) {
                 await bridge.writeClipboard(mockClipboardText);
@@ -994,7 +1163,7 @@ export function createRouter({
               return;
             }
             if (action === 'read') {
-              await requirePermission(appId, app.manifest, 'clipboard.read');
+              await requirePermission(appId, app.manifest, 'clipboard.read', req, urlObj);
               const text = bridge?.readClipboard ? await bridge.readClipboard() : mockClipboardText;
               sendJson(res, 200, { ok: true, action: 'read', text });
               return;
@@ -1002,6 +1171,18 @@ export function createRouter({
             sendError(res, { code: 'INVALID_PARAMS', statusCode: 400, message: '不支持的剪贴板动作' });
             return;
           }
+        }
+
+        // 清理应用临时快捷按钮（仅删除 temporary=true 的快捷按钮）
+        if (sub[0] === 'dsh' && sub[1] === 'quick-buttons' && sub.length === 2 && method === 'DELETE') {
+          await requireApp(appId);
+          const instanceToken = urlObj.searchParams.get('instanceToken') || null;
+          const result = (await bridge?.unregisterQuickButtons?.(appId, null, {
+            temporaryOnly: true,
+            instanceToken,
+          })) || { unregistered: true };
+          sendJson(res, 200, { ok: true, appId, ...result });
+          return;
         }
 
         // DSH 统一桥接转发
@@ -1017,7 +1198,7 @@ export function createRouter({
             });
             return;
           }
-          await requirePermission(appId, app.manifest, permissionId);
+          const permRes = await requirePermission(appId, app.manifest, permissionId, req, urlObj);
           if (!bridge) {
             sendError(res, {
               code: 'DSH_UNAVAILABLE',
@@ -1031,14 +1212,29 @@ export function createRouter({
           let result;
           if (action === 'globalConfig') {
             if (body?.op === 'set' || body?.patch !== undefined) {
-              result = await bridge.setGlobalConfig(body.patch ?? body);
+              const cfgArg = body?.namespace || body?.ns ? body : (body.patch ?? body);
+              result = await bridge.setGlobalConfig(cfgArg);
             } else {
               result = await bridge.getGlobalConfig();
             }
           } else if (action === 'setGlobalConfig') {
-            result = await bridge.setGlobalConfig(body?.patch ?? body);
+            const cfgArg =
+              body?.namespace || body?.ns
+                ? body
+                : (body?.patch && (body.patch.namespace || body.patch.ns)
+                  ? body.patch
+                  : (body?.patch ?? body));
+            result = await bridge.setGlobalConfig(cfgArg);
           } else if (action === 'getGlobalConfig' || action === 'getAppearance' || action === 'readStatus') {
             result = await bridge[action](body);
+          } else if (action === 'registerQuickButton') {
+            const isTemporary = Boolean(permRes?.grantUsed);
+            result = await bridge.registerQuickButton({
+              ...body,
+              appId,
+              temporary: isTemporary,
+              instanceToken: isTemporary ? (body?.instanceToken || null) : null,
+            });
           } else if (typeof bridge[action] === 'function') {
             result = await bridge[action]({ ...body, appId });
           } else {
@@ -1053,7 +1249,8 @@ export function createRouter({
           return;
         }
 
-        // Phase 3 扩展占位路由：联网、工具代跑、本地后端托管
+        // 扩展路由：联网、工具代跑、本地后端托管
+        const grantToken = extractGrantToken(req, urlObj);
         if (sub[0] === 'net') {
           if (sub[1] === 'request' && method === 'POST') {
             if (!extensions?.netProxy?.handleRequest) {
@@ -1061,7 +1258,7 @@ export function createRouter({
               return;
             }
             const body = await readJsonBody(req);
-            const result = await extensions.netProxy.handleRequest(appId, body);
+            const result = await extensions.netProxy.handleRequest(appId, body, { grantToken });
             sendJson(res, 200, { ok: true, ...result });
             return;
           }
@@ -1070,7 +1267,7 @@ export function createRouter({
               sendNotImplemented(res, 'netProxy');
               return;
             }
-            await extensions.netProxy.handleMediaProxy(appId, req, res, urlObj);
+            await extensions.netProxy.handleMediaProxy(appId, req, res, urlObj, { grantToken });
             return;
           }
         }
@@ -1081,7 +1278,7 @@ export function createRouter({
             return;
           }
           const body = await readJsonBody(req);
-          const result = await extensions.toolRunner.run(appId, body, { pickedHandles });
+          const result = await extensions.toolRunner.run(appId, body, { pickedHandles, grantToken });
           sendJson(res, 200, { ok: true, ...result });
           return;
         }
@@ -1098,7 +1295,7 @@ export function createRouter({
             return;
           }
           if (sub[1] === 'start' && method === 'POST') {
-            const result = await extensions.backendHost.start(appId);
+            const result = await extensions.backendHost.start(appId, { grantToken });
             sendJson(res, 200, { ok: true, ...result });
             return;
           }
@@ -1113,7 +1310,7 @@ export function createRouter({
             return;
           }
           if (sub[1] === 'proxy') {
-            await extensions.backendHost.proxyRequest(appId, sub.slice(2).join('/'), req, res, urlObj);
+            await extensions.backendHost.proxyRequest(appId, sub.slice(2).join('/'), req, res, urlObj, { grantToken });
             return;
           }
         }
@@ -1123,26 +1320,26 @@ export function createRouter({
       if (method === 'GET' || method === 'HEAD') {
         if (pathname === '/' || pathname === '/index.html') {
           const target = urlObj.searchParams.get('preview') === '1' ? 'preview-host.html' : 'index.html';
-          const served = await serveStaticFile(res, path.join(PROJECT_ROOT, 'web', target));
+          const served = await serveStaticFile(res, path.join(PROJECT_ROOT, 'web', target), { 'Cache-Control': 'no-store' }, method);
           if (served) return;
         }
 
         if (pathname === '/preview-host.html') {
-          const served = await serveStaticFile(res, path.join(PROJECT_ROOT, 'web', 'preview-host.html'));
+          const served = await serveStaticFile(res, path.join(PROJECT_ROOT, 'web', 'preview-host.html'), { 'Cache-Control': 'no-store' }, method);
           if (served) return;
         }
 
         if (pathname.startsWith('/web/')) {
           const rel = pathname.slice('/web/'.length) || 'index.html';
           const filePath = safeResolveUnder(path.join(PROJECT_ROOT, 'web'), rel);
-          const served = await serveStaticFile(res, filePath);
+          const served = await serveStaticFile(res, filePath, { 'Cache-Control': 'no-store' }, method);
           if (served) return;
         }
 
         if (pathname.startsWith('/sdk/')) {
           const rel = pathname.slice('/sdk/'.length);
           const filePath = safeResolveUnder(path.join(PROJECT_ROOT, 'sdk'), rel);
-          const served = await serveStaticFile(res, filePath);
+          const served = await serveStaticFile(res, filePath, { 'Cache-Control': 'no-store' }, method);
           if (served) return;
         }
 
@@ -1158,10 +1355,16 @@ export function createRouter({
           const appDir = await appManager.getAppDir(appId);
           const rel = segments.slice(2).join('/') || app.manifest?.entry || 'index.html';
           const filePath = safeResolveUnder(appDir, rel);
-          const served = await serveStaticFile(res, filePath, {
-            'Content-Security-Policy': APP_RUNTIME_CSP,
-            'Referrer-Policy': 'no-referrer',
-          });
+          const served = await serveStaticFile(
+            res,
+            filePath,
+            {
+              'Content-Security-Policy': APP_RUNTIME_CSP,
+              'Referrer-Policy': 'no-referrer',
+              'Cache-Control': 'no-store',
+            },
+            method
+          );
           if (served) return;
         }
       }

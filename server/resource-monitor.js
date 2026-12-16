@@ -131,6 +131,69 @@ export function createResourceMonitor({
   const heartbeats = new Map();
   const backendMetrics = new Map();
   let timer = null;
+  let sampling = false;
+  let currentIntervalMs = sampleIntervalMs;
+
+  function resolveCurrentLimits(cfg = null) {
+    const cfgLimits = cfg?.resourceLimits && typeof cfg.resourceLimits === 'object' ? cfg.resourceLimits : {};
+    return {
+      heartbeatTimeoutMs:
+        typeof cfgLimits.heartbeatTimeoutMs === 'number' && cfgLimits.heartbeatTimeoutMs > 0
+          ? cfgLimits.heartbeatTimeoutMs
+          : heartbeatTimeoutMs,
+      maxRssMb:
+        typeof cfgLimits.maxRssMb === 'number' && cfgLimits.maxRssMb > 0
+          ? cfgLimits.maxRssMb
+          : (typeof cfg?.maxBackendRssMb === 'number' && cfg.maxBackendRssMb > 0 ? cfg.maxBackendRssMb : maxRssMb),
+      maxCpuPercent:
+        typeof cfgLimits.maxCpuPercent === 'number' && cfgLimits.maxCpuPercent > 0
+          ? cfgLimits.maxCpuPercent
+          : (typeof cfg?.maxBackendCpuPercent === 'number' && cfg.maxBackendCpuPercent > 0 ? cfg.maxBackendCpuPercent : maxCpuPercent),
+      sampleIntervalMs:
+        typeof cfgLimits.sampleIntervalMs === 'number' && cfgLimits.sampleIntervalMs >= 500
+          ? cfgLimits.sampleIntervalMs
+          : sampleIntervalMs,
+    };
+  }
+
+  async function sampleWinBatch(runningBackends, prevMap) {
+    const pids = runningBackends.map((b) => b.pid).filter((pid) => Number.isInteger(pid) && pid > 0);
+    if (pids.length === 0) return new Map();
+    const out = new Map();
+    try {
+      const cmd = `Get-Process -Id ${pids.join(',')} -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id)|$($_.WorkingSet64)|$($_.CPU)" }`;
+      const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', cmd]);
+      const now = Date.now();
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const [pidStr, rssStr, cpuStr] = line.split('|');
+        const pid = Number(pidStr);
+        if (!Number.isInteger(pid)) continue;
+        const rssBytes = Number(rssStr || 0);
+        const cpuSec = Number(cpuStr || 0);
+        const item = runningBackends.find((b) => b.pid === pid);
+        const prev = item ? prevMap.get(item.appId) : null;
+        let cpuPercent = 0;
+        if (prev && Number.isFinite(cpuSec) && now > prev.ts) {
+          const dtSec = (now - prev.ts) / 1000;
+          const dCpu = Math.max(0, cpuSec - prev.rawCpu);
+          cpuPercent = Number(((dCpu / dtSec) * 100).toFixed(2));
+        }
+        out.set(pid, {
+          pid,
+          rssBytes,
+          rssMb: Number((rssBytes / (1024 * 1024)).toFixed(2)),
+          cpuPercent,
+          rawCpu: Number.isFinite(cpuSec) ? cpuSec : 0,
+          ts: now,
+        });
+      }
+    } catch {
+      // ignore batch error
+    }
+    return out;
+  }
 
   function recordHeartbeat(appId, ts = Date.now()) {
     if (!appId || typeof appId !== 'string') {
@@ -160,89 +223,99 @@ export function createResourceMonitor({
   }
 
   async function sampleOnce() {
-    const now = Date.now();
-    const cfg = typeof configStore?.get === 'function' ? await configStore.get() : {};
-    const cfgLimits = cfg?.resourceLimits && typeof cfg.resourceLimits === 'object' ? cfg.resourceLimits : {};
-    const effectiveHeartbeatTimeoutMs =
-      typeof cfgLimits.heartbeatTimeoutMs === 'number' && cfgLimits.heartbeatTimeoutMs > 0
-        ? cfgLimits.heartbeatTimeoutMs
-        : heartbeatTimeoutMs;
-    const effectiveRssLimitMb =
-      typeof cfgLimits.maxRssMb === 'number' && cfgLimits.maxRssMb > 0
-        ? cfgLimits.maxRssMb
-        : (typeof cfg?.maxBackendRssMb === 'number' && cfg.maxBackendRssMb > 0 ? cfg.maxBackendRssMb : maxRssMb);
-    const effectiveCpuLimit =
-      typeof cfgLimits.maxCpuPercent === 'number' && cfgLimits.maxCpuPercent > 0
-        ? cfgLimits.maxCpuPercent
-        : (typeof cfg?.maxBackendCpuPercent === 'number' && cfg.maxBackendCpuPercent > 0 ? cfg.maxBackendCpuPercent : maxCpuPercent);
+    if (sampling) return getStatuses();
+    sampling = true;
+    try {
+      const now = Date.now();
+      const cfg = typeof configStore?.get === 'function' ? await configStore.get() : {};
+      const resolved = resolveCurrentLimits(cfg);
+      const effectiveHeartbeatTimeoutMs = resolved.heartbeatTimeoutMs;
+      const effectiveRssLimitMb = resolved.maxRssMb;
+      const effectiveCpuLimit = resolved.maxCpuPercent;
+      if (timer && resolved.sampleIntervalMs !== currentIntervalMs) {
+        currentIntervalMs = resolved.sampleIntervalMs;
+        clearInterval(timer);
+        timer = setInterval(() => {
+          sampleOnce().catch(() => {});
+        }, currentIntervalMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      }
 
-    // 1. 检查前端心跳超时
-    for (const [appId, hb] of heartbeats.entries()) {
-      if (now - hb.lastHeartbeatAt > effectiveHeartbeatTimeoutMs) {
-        hb.unresponsive = true;
-        if (!hb.notifiedUnresponsive) {
-          hb.notifiedUnresponsive = true;
-          sseBus?.emit('resource.alert', {
-            type: 'heartbeat_timeout',
-            appId,
-            message: `应用 ${appId} 页面长时间无响应`,
-            lastHeartbeatAt: hb.lastHeartbeatAt,
-            timeoutMs: effectiveHeartbeatTimeoutMs,
-            ts: now,
-          });
+      // 1. 检查前端心跳超时
+      for (const [appId, hb] of heartbeats.entries()) {
+        if (now - hb.lastHeartbeatAt > effectiveHeartbeatTimeoutMs) {
+          hb.unresponsive = true;
+          if (!hb.notifiedUnresponsive) {
+            hb.notifiedUnresponsive = true;
+            sseBus?.emit('resource.alert', {
+              type: 'heartbeat_timeout',
+              appId,
+              message: `应用 ${appId} 页面长时间无响应`,
+              lastHeartbeatAt: hb.lastHeartbeatAt,
+              timeoutMs: effectiveHeartbeatTimeoutMs,
+              ts: now,
+            });
+          }
         }
       }
-    }
 
-    // 2. 采样托管本地后端进程资源占用
-    const runningBackends = backendHost?.listStatuses ? backendHost.listStatuses() : [];
-    const activeIds = new Set(runningBackends.map((b) => b.appId));
-    for (const trackedId of Array.from(backendMetrics.keys())) {
-      if (!activeIds.has(trackedId)) {
-        backendMetrics.delete(trackedId);
+      // 2. 采样托管本地后端进程资源占用
+      const runningBackends = backendHost?.listStatuses ? backendHost.listStatuses() : [];
+      const activeIds = new Set(runningBackends.map((b) => b.appId));
+      for (const trackedId of Array.from(backendMetrics.keys())) {
+        if (!activeIds.has(trackedId)) {
+          backendMetrics.delete(trackedId);
+        }
       }
-    }
 
-    for (const item of runningBackends) {
-      const prev = backendMetrics.get(item.appId);
-      const stats = await sampleProcess(item.pid, prev);
-      if (!stats) continue;
+      let winBatchMap = null;
+      if (process.platform === 'win32' && sampleProcess === defaultSampleProcess && runningBackends.length > 0) {
+        winBatchMap = await sampleWinBatch(runningBackends, backendMetrics);
+      }
 
-      const overRss = stats.rssMb > effectiveRssLimitMb;
-      const overCpu = stats.cpuPercent > effectiveCpuLimit;
-      const metric = {
-        appId: item.appId,
-        pid: item.pid,
-        port: item.port,
-        rssBytes: stats.rssBytes,
-        rssMb: stats.rssMb,
-        cpuPercent: stats.cpuPercent,
-        rawCpu: stats.rawCpu,
-        ts: stats.ts || now,
-        overLimit: overRss || overCpu,
-        alertSent: Boolean(prev?.alertSent),
-      };
+      for (const item of runningBackends) {
+        const prev = backendMetrics.get(item.appId);
+        const stats = winBatchMap ? winBatchMap.get(item.pid) || null : await sampleProcess(item.pid, prev);
+        if (!stats) continue;
 
-      if (metric.overLimit && !metric.alertSent) {
-        metric.alertSent = true;
-        sseBus?.emit('resource.alert', {
-          type: 'resource_limit',
+        const overRss = stats.rssMb > effectiveRssLimitMb;
+        const overCpu = stats.cpuPercent > effectiveCpuLimit;
+        const metric = {
           appId: item.appId,
           pid: item.pid,
-          rssMb: metric.rssMb,
-          cpuPercent: metric.cpuPercent,
-          limits: { maxRssMb: effectiveRssLimitMb, maxCpuPercent: effectiveCpuLimit },
-          message: `应用 ${item.appId} 本地后台资源占用过高 (内存 ${metric.rssMb}MB, CPU ${metric.cpuPercent}%)`,
-          ts: now,
-        });
-      } else if (!metric.overLimit) {
-        metric.alertSent = false;
+          port: item.port,
+          rssBytes: stats.rssBytes,
+          rssMb: stats.rssMb,
+          cpuPercent: stats.cpuPercent,
+          rawCpu: stats.rawCpu,
+          ts: stats.ts || now,
+          overLimit: overRss || overCpu,
+          alertSent: Boolean(prev?.alertSent),
+        };
+
+        if (metric.overLimit && !metric.alertSent) {
+          metric.alertSent = true;
+          sseBus?.emit('resource.alert', {
+            type: 'resource_limit',
+            appId: item.appId,
+            pid: item.pid,
+            rssMb: metric.rssMb,
+            cpuPercent: metric.cpuPercent,
+            limits: { maxRssMb: effectiveRssLimitMb, maxCpuPercent: effectiveCpuLimit },
+            message: `应用 ${item.appId} 本地后台资源占用过高 (内存 ${metric.rssMb}MB, CPU ${metric.cpuPercent}%)`,
+            ts: now,
+          });
+        } else if (!metric.overLimit) {
+          metric.alertSent = false;
+        }
+
+        backendMetrics.set(item.appId, metric);
       }
 
-      backendMetrics.set(item.appId, metric);
+      return getStatuses();
+    } finally {
+      sampling = false;
     }
-
-    return getStatuses();
   }
 
   function getStatuses() {
@@ -273,6 +346,8 @@ export function createResourceMonitor({
       });
     }
 
+    const cfg = typeof configStore?.get === 'function' ? configStore.get() : null;
+    const resolved = resolveCurrentLimits(cfg && typeof cfg.then !== 'function' ? cfg : null);
     return {
       apps,
       heartbeats: Array.from(heartbeats.values()).map((h) => ({
@@ -291,9 +366,9 @@ export function createResourceMonitor({
         sampledAt: m.ts,
       })),
       limits: {
-        heartbeatTimeoutMs,
-        maxRssMb,
-        maxCpuPercent,
+        heartbeatTimeoutMs: resolved.heartbeatTimeoutMs,
+        maxRssMb: resolved.maxRssMb,
+        maxCpuPercent: resolved.maxCpuPercent,
       },
     };
   }

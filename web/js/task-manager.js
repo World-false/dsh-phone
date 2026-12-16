@@ -32,14 +32,21 @@ export function createTaskManager({
   rpcHost,
   getAppById,
   getConfig,
+  getVolumeState,
   onActiveAppChanged,
   onTaskListChanged,
   onUnresponsiveChanged,
+  onAppClosed,
+  confirmUnsavedClose,
+  onFlushWarning,
 } = {}) {
   const tasks = new Map(); // appId -> taskRecord
   const pendingAppData = new Map(); // targetAppId -> Array<{ fromAppId, data, ts }>
+  const pendingReopen = new Map(); // appId -> options queued while closing
   let activeAppId = null;
   let drawerOpen = false;
+  let shellVisible = true;
+  let viewMode = 'desktop'; // 'desktop' | 'app' | 'settings'
   if (drawerEl) {
     drawerEl.classList.remove('hidden');
     drawerEl.dataset.open = 'false';
@@ -93,14 +100,78 @@ export function createTaskManager({
 
     const excess = bgTasks.length - maxBg;
     for (let i = 0; i < excess; i += 1) {
-      closeApp(bgTasks[i].appId);
+      const victimId = bgTasks[i].appId;
+      void (async () => {
+        const res = await rpcHost?.requestFlush?.(victimId, { reason: 'evict', timeoutMs: 1200 }).catch(() => ({ ok: false, error: '保存超时' }));
+        if (res?.ok === false) {
+          onFlushWarning?.(victimId, res);
+          return;
+        }
+        await closeApp(victimId, { skipFlush: true, force: true });
+      })();
     }
+  }
+
+  function isTaskInBackground(appId) {
+    return !shellVisible || viewMode !== 'app' || appId !== activeAppId;
+  }
+
+  function isBackgroundAllowed(appId) {
+    if (typeof rpcHost?.isPermissionEffective === 'function') {
+      return Boolean(rpcHost.isPermissionEffective(appId, 'lifecycle.background'));
+    }
+    const app = getAppById?.(appId);
+    return app?.permissions?.permissions?.['lifecycle.background'] === 'allow';
+  }
+
+  function syncTaskBackgroundEvent(appId, { force = false, flushReason = 'background' } = {}) {
+    const task = tasks.get(appId);
+    if (!task || task.closing) return;
+    const inBg = isTaskInBackground(appId);
+    const bgAllowed = isBackgroundAllowed(appId);
+    const effectiveKeepAlive = Boolean(task.backgroundKeepAlive && bgAllowed);
+    const prev = task.lastBgEvent;
+    if (!force && prev && prev.background === inBg && prev.keepAlive === effectiveKeepAlive) {
+      return;
+    }
+    task.lastBgEvent = { background: inBg, keepAlive: effectiveKeepAlive };
+    if (inBg && !effectiveKeepAlive) {
+      task.audioPlaying = false;
+      void rpcHost?.requestFlush?.(appId, { reason: flushReason, timeoutMs: 450 });
+    }
+    rpcHost?.pushEvent?.(appId, 'backgroundStateChanged', {
+      background: inBg,
+      inBackground: inBg,
+      keepAlive: effectiveKeepAlive,
+    });
+  }
+
+  function reconcileAllBackgroundStates() {
+    for (const appId of tasks.keys()) {
+      syncTaskBackgroundEvent(appId);
+    }
+  }
+
+  function setShellVisibility(visible) {
+    const next = Boolean(visible);
+    if (shellVisible === next) return;
+    shellVisible = next;
+    reconcileAllBackgroundStates();
+    emitTaskChanges();
+  }
+
+  function setViewMode(nextView) {
+    const normalized = nextView === 'app' || nextView === 'settings' ? nextView : 'desktop';
+    if (viewMode === normalized) return;
+    viewMode = normalized;
+    reconcileAllBackgroundStates();
   }
 
   function moveTaskToBackground(appId) {
     const task = tasks.get(appId);
     if (!task) return;
     task.iframeEl.classList.add('is-background');
+    syncTaskBackgroundEvent(appId, { force: true, flushReason: 'background' });
   }
 
   function moveTaskToForeground(appId) {
@@ -110,6 +181,7 @@ export function createTaskManager({
       stageHostEl.appendChild(task.iframeEl);
     }
     task.iframeEl.classList.remove('is-background');
+    syncTaskBackgroundEvent(appId, { force: true });
   }
 
   function createTaskIframe(app, instanceToken, payload) {
@@ -123,14 +195,29 @@ export function createTaskManager({
     }
     iframe.title = app.manifest?.name || app.id;
     const base = api?.baseUrl || '';
-    iframe.src = `${base}/app-runtime/${encodeURIComponent(app.id)}/${entry}?instanceToken=${encodeURIComponent(instanceToken)}`;
+    const cacheBust = encodeURIComponent(app.updatedAt || app.manifest?.version || '1');
+    iframe.src = `${base}/app-runtime/${encodeURIComponent(app.id)}/${entry}?instanceToken=${encodeURIComponent(instanceToken)}&v=${cacheBust}`;
 
     iframe.addEventListener('load', () => {
       const appObj = getAppById?.(app.id);
       const cfg = getConfig?.() || {};
+      const task = tasks.get(app.id);
       rpcHost?.pushEvent?.(app.id, 'themeChanged', {
         theme: cfg.theme || 'light',
         lang: cfg.lang || 'zh-CN',
+      });
+      if (typeof getVolumeState === 'function') {
+        const vol = getVolumeState(app.id);
+        if (vol) {
+          rpcHost?.pushEvent?.(app.id, 'volumeChanged', vol);
+        }
+      }
+      const bgAllowed = isBackgroundAllowed(app.id);
+      const inBg = isTaskInBackground(app.id);
+      rpcHost?.pushEvent?.(app.id, 'backgroundStateChanged', {
+        background: inBg,
+        inBackground: inBg,
+        keepAlive: Boolean(task?.backgroundKeepAlive && bgAllowed),
       });
       if (payload !== undefined) {
         rpcHost?.pushEvent?.(app.id, 'appDataReceived', {
@@ -147,11 +234,22 @@ export function createTaskManager({
     return iframe;
   }
 
-  function openApp(appId, { background = false, payload } = {}) {
+  function openApp(appId, { background = false, payload, quickAction = null } = {}) {
     const app = getAppById?.(appId);
     if (!app) return null;
 
     let task = tasks.get(appId);
+    if (task?.closing) {
+      const prevPending = pendingReopen.get(appId);
+      const quickActions = prevPending?.quickActions ? [...prevPending.quickActions] : [];
+      if (quickAction) quickActions.push(quickAction);
+      pendingReopen.set(appId, {
+        background,
+        payload: payload !== undefined ? payload : prevPending?.payload,
+        quickActions,
+      });
+      return null;
+    }
     if (!task) {
       const instanceToken = createInstanceToken();
       const iframeEl = createTaskIframe(app, instanceToken, payload);
@@ -164,6 +262,7 @@ export function createTaskManager({
         backgroundKeepAlive: app.permissions?.permissions?.['lifecycle.background'] === 'allow',
         audioPlaying: false,
         unresponsive: false,
+        closing: false,
         missedHeartbeats: 0,
         lastPingTs: 0,
         lastPongTs: Date.now(),
@@ -189,6 +288,7 @@ export function createTaskManager({
         moveTaskToBackground(activeAppId);
       }
       activeAppId = appId;
+      viewMode = 'app';
       moveTaskToForeground(appId);
       enforceBackgroundLimit();
       onActiveAppChanged?.(app, task);
@@ -215,22 +315,104 @@ export function createTaskManager({
     }
   }
 
-  function closeApp(appId) {
+  async function closeApp(appId, { skipFlush = false, force = false, reason = 'close' } = {}) {
     const task = tasks.get(appId);
-    if (!task) return;
-    tasks.delete(appId);
-    rpcHost?.detachApp?.(appId);
-    task.iframeEl.remove();
+    if (!task || task.closing) return { closed: !task, blocked: Boolean(task?.closing) };
+    task.closing = true;
+
+    if (!skipFlush && !force) {
+      const flushRes = await rpcHost?.requestFlush?.(appId, { reason, timeoutMs: 2500 })
+        .catch((err) => ({ ok: false, status: 'failed', error: err?.message || '保存失败' }));
+      if (flushRes && flushRes.ok === false) {
+        if (typeof confirmUnsavedClose === 'function') {
+          const app = getAppById?.(appId);
+          setDrawerOpen(false);
+          // 切回前台让用户看到未保存内容或手动导出（即使 activeAppId 已指向当前应用，也可能正处于设置页或最近任务抽屉）
+          if (activeAppId !== appId) {
+            if (activeAppId && tasks.has(activeAppId)) {
+              moveTaskToBackground(activeAppId);
+            }
+            activeAppId = appId;
+          }
+          viewMode = 'app';
+          moveTaskToForeground(appId);
+          emitTaskChanges();
+          onActiveAppChanged?.(app, task);
+          const choice = await confirmUnsavedClose({ appId, app, flushRes, reason });
+          task.closing = false;
+          if (choice === 'retry') {
+            return closeApp(appId, { skipFlush: false, force: false, reason });
+          }
+          if (choice === 'discard') {
+            return closeApp(appId, { skipFlush: true, force: true, reason });
+          }
+          setDrawerOpen(false);
+          viewMode = 'app';
+          moveTaskToForeground(appId);
+          onActiveAppChanged?.(app, task);
+        } else {
+          task.closing = false;
+        }
+        return { closed: false, blocked: true, flushRes };
+      }
+    }
+
+    task.iframeEl.classList.add('is-background');
 
     if (activeAppId === appId) {
       activeAppId = null;
       onActiveAppChanged?.(null, null);
     }
+
+    tasks.delete(appId);
+    rpcHost?.detachApp?.(appId, task.instanceToken);
+    task.iframeEl.remove();
+    api?.untrackHeartbeat?.(appId).catch(() => {});
+    onAppClosed?.(appId);
     emitTaskChanges();
+
+    if (pendingReopen.has(appId)) {
+      const reopenOpts = pendingReopen.get(appId);
+      pendingReopen.delete(appId);
+      openApp(appId, reopenOpts);
+      if (Array.isArray(reopenOpts?.quickActions)) {
+        for (const qa of reopenOpts.quickActions) {
+          rpcHost?.enqueueQuickAction?.(appId, qa);
+        }
+      }
+    }
+    return { closed: true, blocked: false };
+  }
+
+  async function flushAllTasks(reason = 'flush') {
+    const ids = Array.from(tasks.keys());
+    if (ids.length === 0) return { ok: true, results: [] };
+    const settled = await Promise.all(
+      ids.map(async (id) => ({
+        appId: id,
+        ...(await (rpcHost?.requestFlush?.(id, { reason, timeoutMs: 1200 }) || Promise.resolve({ ok: true }))),
+      }))
+    );
+    return {
+      ok: settled.every((r) => r.ok !== false),
+      results: settled,
+    };
+  }
+
+  async function reloadApp(appId) {
+    const existing = tasks.get(appId);
+    if (!existing) return { reloaded: false };
+    const wasActive = activeAppId === appId;
+    const closeRes = await closeApp(appId, { reason: 'upgrade' });
+    if (!closeRes?.closed) {
+      return { reloaded: false, blocked: true };
+    }
+    openApp(appId, { background: !wasActive });
+    return { reloaded: true };
   }
 
   async function forceKillApp(appId) {
-    closeApp(appId);
+    await closeApp(appId, { skipFlush: true, force: true, reason: 'kill' });
     try {
       if (api?.killApp) {
         await api.killApp(appId);
@@ -242,27 +424,50 @@ export function createTaskManager({
     }
   }
 
-  function clearAllTasks() {
+  async function clearAllTasks({ skipFlush = false, force = false, reason = 'clear' } = {}) {
+    const blockedAppIds = [];
     for (const appId of Array.from(tasks.keys())) {
-      closeApp(appId);
+      const res = await closeApp(appId, { skipFlush, force, reason });
+      if (!res?.closed) blockedAppIds.push(appId);
     }
+    return {
+      allClosed: blockedAppIds.length === 0,
+      blockedAppIds,
+    };
   }
 
   function setAppTitle(appId, title) {
     const task = tasks.get(appId);
     if (!task) return;
     task.title = String(title || task.title);
-    if (activeAppId === appId) {
+    if (activeAppId === appId && viewMode === 'app') {
       onActiveAppChanged?.(getAppById?.(appId), task);
     }
     if (drawerOpen) renderDrawer();
   }
 
-  function setBackgroundKeepAlive(appId, enabled) {
+  function setBackgroundKeepAlive(appId, enabled, { instanceToken = null } = {}) {
+    const task = tasks.get(appId);
+    if (!task) return { enabled: false };
+    if (instanceToken && task.instanceToken !== instanceToken) {
+      return { enabled: false };
+    }
+    const bgAllowed = isBackgroundAllowed(appId);
+    task.backgroundKeepAlive = Boolean(enabled) && bgAllowed;
+    syncTaskBackgroundEvent(appId, { force: true });
+    emitTaskChanges();
+    return { enabled: task.backgroundKeepAlive };
+  }
+
+  function syncPermissionChange(appId, changedPermMap = {}) {
+    syncIframeAllow(appId);
     const task = tasks.get(appId);
     if (!task) return;
-    task.backgroundKeepAlive = Boolean(enabled);
-    emitTaskChanges();
+    if (Object.hasOwn(changedPermMap, 'lifecycle.background') && changedPermMap['lifecycle.background'] !== 'allow') {
+      task.backgroundKeepAlive = false;
+      syncTaskBackgroundEvent(appId, { force: true });
+      emitTaskChanges();
+    }
   }
 
   function setAppAudioState(appId, playing) {
@@ -363,8 +568,13 @@ export function createTaskManager({
       const tags = document.createElement('div');
       tags.className = 'recent-task-tags';
       const statusTag = document.createElement('span');
-      statusTag.className = `tag-badge ${item.active ? 'is-blue' : 'is-green'}`;
-      statusTag.textContent = item.active ? '当前前台' : '后台保活';
+      const statusClass = item.active
+        ? 'is-blue'
+        : (item.backgroundKeepAlive ? 'is-green' : 'is-amber');
+      statusTag.className = `tag-badge ${statusClass}`;
+      statusTag.textContent = item.active
+        ? '当前前台'
+        : (item.backgroundKeepAlive ? '后台保活' : '后台待机');
       tags.appendChild(statusTag);
 
       if (item.audioPlaying) {
@@ -438,10 +648,15 @@ export function createTaskManager({
     closeApp,
     forceKillApp,
     clearAllTasks,
+    flushAllTasks,
+    reloadApp,
     setAppTitle,
     setBackgroundKeepAlive,
+    setShellVisibility,
+    setViewMode,
     setAppAudioState,
     syncIframeAllow,
+    syncPermissionChange,
     enqueueAppData,
     onHeartbeatPong,
     getRunningTasks,
@@ -453,7 +668,7 @@ export function createTaskManager({
     runAutostart,
     destroy() {
       clearInterval(heartbeatTimer);
-      clearAllTasks();
+      void clearAllTasks({ skipFlush: true });
     },
   };
 }

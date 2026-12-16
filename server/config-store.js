@@ -64,6 +64,48 @@ function createDefaultDesktopLayout() {
   };
 }
 
+function sanitizeShellWindow(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const num = (v, min, max) =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.round(Math.min(max, Math.max(min, v))) : null;
+  const x = num(raw.x, -4000, 8000);
+  const y = num(raw.y, -4000, 8000);
+  const width = num(raw.width, 240, 4000);
+  const height = num(raw.height, 320, 4000);
+  const mode = VALID_WINDOW_MODES.has(raw.mode) ? raw.mode : 'mini';
+  const maximized = Boolean(raw.maximized);
+  const hasUserPosition = Boolean(raw.hasUserPosition ?? raw.customMoved);
+  let restoreRect = null;
+  if (raw.restoreRect && typeof raw.restoreRect === 'object') {
+    const rx = num(raw.restoreRect.x, -4000, 8000);
+    const ry = num(raw.restoreRect.y, -4000, 8000);
+    const rw = num(raw.restoreRect.width, 240, 4000);
+    const rh = num(raw.restoreRect.height, 320, 4000);
+    if (rw && rh) {
+      restoreRect = {
+        x: rx,
+        y: ry,
+        width: rw,
+        height: rh,
+        mode: VALID_WINDOW_MODES.has(raw.restoreRect.mode) ? raw.restoreRect.mode : mode,
+        hasUserPosition: Boolean(raw.restoreRect.hasUserPosition ?? raw.restoreRect.customMoved),
+      };
+    }
+  }
+  return {
+    mode,
+    x,
+    y,
+    width,
+    height,
+    maximized,
+    hasUserPosition,
+    restoreRect,
+  };
+}
+
 function sanitizeConfig(raw, categoryRiskMap) {
   const defaults = createDefaultConfig();
   const input = raw && typeof raw === 'object' ? raw : {};
@@ -131,6 +173,7 @@ function sanitizeConfig(raw, categoryRiskMap) {
     theme: VALID_THEMES.has(input.theme) ? input.theme : defaults.theme,
     lang: typeof input.lang === 'string' && input.lang.trim() ? input.lang.trim() : defaults.lang,
     defaultWindowMode: VALID_WINDOW_MODES.has(input.defaultWindowMode) ? input.defaultWindowMode : defaults.defaultWindowMode,
+    shellWindow: sanitizeShellWindow(input.shellWindow),
     maxBackgroundApps: maxBg,
     masterVolume: volume,
     masterMuted: typeof input.masterMuted === 'boolean' ? input.masterMuted : defaults.masterMuted,

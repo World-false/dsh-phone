@@ -1,3 +1,4 @@
+import dns from 'node:dns/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -39,18 +40,40 @@ async function readJsonBody(req) {
   return raw ? JSON.parse(raw) : {};
 }
 
-function isDisallowedHost(hostname) {
-  const host = String(hostname || '').toLowerCase();
-  if (!host || host === 'localhost' || host.endsWith('.local')) return true;
-  if (net.isIP(host)) {
-    if (host === '::1' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) return true;
-    const parts = host.split('.').map(Number);
-    if (parts[0] === 127 || parts[0] === 10 || parts[0] === 0) return true;
-    if (parts[0] === 169 && parts[1] === 254) return true;
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-    if (parts[0] === 192 && parts[1] === 168) return true;
+function isPrivateIp(rawIp) {
+  const ip = String(rawIp || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const zoneIdx = ip.indexOf('%');
+  const host = zoneIdx >= 0 ? ip.slice(0, zoneIdx) : ip;
+  const v4Match = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+  const check = v4Match ? v4Match[1] : host;
+  if (net.isIPv4(check)) {
+    const p = check.split('.').map(Number);
+    if (p[0] === 0 || p[0] === 10 || p[0] === 127) return true;
+    if (p[0] === 169 && p[1] === 254) return true;
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+    if (p[0] === 192 && p[1] === 168) return true;
+    if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;
+    return false;
+  }
+  if (net.isIPv6(check)) {
+    if (check === '::' || check === '::1') return true;
+    if (/^(fc|fd|fe8|fe9|fea|feb)/i.test(check)) return true;
+    return false;
   }
   return false;
+}
+
+async function isDisallowedHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
+  if (net.isIP(host)) return isPrivateIp(host);
+  try {
+    const records = await dns.lookup(host, { all: true });
+    if (!records || records.length === 0) return true;
+    return records.some((r) => isPrivateIp(r.address));
+  } catch {
+    return true;
+  }
 }
 
 function wrapCover(cover) {
@@ -142,7 +165,7 @@ async function proxyStream(req, res, rawUrl, { defaultType, rangePass }) {
     res.writeHead(400).end();
     return;
   }
-  if (!/^https?:$/.test(target.protocol) || isDisallowedHost(target.hostname)) {
+  if (!/^https?:$/.test(target.protocol) || await isDisallowedHost(target.hostname)) {
     res.writeHead(403).end();
     return;
   }
@@ -152,15 +175,44 @@ async function proxyStream(req, res, rawUrl, { defaultType, rangePass }) {
     headers.Range = req.headers.range;
   }
 
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30_000);
+  const onReqClose = () => controller.abort();
+  req.on('close', onReqClose);
+
   let upstream;
   try {
-    upstream = await fetch(target.href, {
-      method: req.method === 'HEAD' ? 'HEAD' : 'GET',
-      headers,
-      redirect: 'follow',
-      signal: AbortSignal.timeout(30_000),
-    });
+    let currentUrl = target.href;
+    for (let hop = 0; hop <= 5; hop += 1) {
+      upstream = await fetch(currentUrl, {
+        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+        headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+      if (upstream.status >= 300 && upstream.status < 400) {
+        const loc = upstream.headers.get('location');
+        await upstream.body?.cancel?.().catch(() => {});
+        if (!loc || hop === 5) {
+          res.writeHead(502).end();
+          return;
+        }
+        const nextUrl = new URL(loc, currentUrl);
+        if (!/^https?:$/.test(nextUrl.protocol) || await isDisallowedHost(nextUrl.hostname)) {
+          res.writeHead(403).end();
+          return;
+        }
+        if (nextUrl.origin !== new URL(currentUrl).origin) {
+          delete headers.Range;
+        }
+        currentUrl = nextUrl.href;
+        continue;
+      }
+      break;
+    }
   } catch (error) {
+    clearTimeout(timeout);
+    req.off('close', onReqClose);
     sendJson(res, 502, { ok: false, error: error?.message || '上游媒体连接失败' });
     return;
   }
@@ -176,6 +228,8 @@ async function proxyStream(req, res, rawUrl, { defaultType, rangePass }) {
 
   res.writeHead(upstream.status, outHeaders);
   if (!upstream.body || req.method === 'HEAD') {
+    clearTimeout(timeout);
+    req.off('close', onReqClose);
     res.end();
     return;
   }
@@ -190,8 +244,10 @@ async function proxyStream(req, res, rawUrl, { defaultType, rangePass }) {
   } catch {
     // 忽略客户端断开
   } finally {
+    clearTimeout(timeout);
+    req.off('close', onReqClose);
     reader.cancel().catch(() => {});
-    res.end();
+    if (!res.writableEnded) res.end();
   }
 }
 

@@ -2,6 +2,8 @@
  * 桌面管理：应用网格、搜索、分类、排序、文件夹管理与安装/卸载入口。
  */
 
+import { applyIcon, createIconEl, iconSvg } from './icons.js';
+
 const CATEGORY_LABELS = {
   all: '全部',
   productivity: '效率',
@@ -10,6 +12,14 @@ const CATEGORY_LABELS = {
   ai: 'AI 助手',
   other: '其他',
 };
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
 
 function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
@@ -37,6 +47,7 @@ export function createDesktop({
   let activeCategory = 'all';
   let sortMode = 'default';
   let openFolderId = null;
+  let showMoreToolbar = false;
 
   function renderIconContent(app) {
     const icon = app?.manifest?.icon;
@@ -218,7 +229,12 @@ export function createDesktop({
         for (const app of apps) {
           const label = document.createElement('label');
           label.style.cssText = 'display:flex;align-items:center;gap:8px;font-size:13px;';
-          label.innerHTML = `<input type="checkbox" value="${app.id}" /> <span>${app.manifest?.name || app.id}</span>`;
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.value = app.id;
+          const span = document.createElement('span');
+          span.textContent = app.manifest?.name || app.id;
+          label.append(cb, span);
           listEl.appendChild(label);
         }
       }
@@ -247,8 +263,8 @@ export function createDesktop({
     const layout = structuredClone(getLayout?.() || { order: [], folders: [], categories: {}, recentApps: [] });
     showModal((modal, close) => {
       modal.innerHTML = `
-        <h3 class="shell-modal-title">${app.manifest?.name || app.id}</h3>
-        <div style="font-size:12px;color:var(--text-secondary);">版本 ${app.manifest?.version || '1.0.0'} · ${app.manifest?.description || '暂无简介'}</div>
+        <h3 class="shell-modal-title">${escapeHtml(app.manifest?.name || app.id)}</h3>
+        <div style="font-size:12px;color:var(--text-secondary);">版本 ${escapeHtml(app.manifest?.version || '1.0.0')} · ${escapeHtml(app.manifest?.description || '暂无简介')}</div>
         <div class="shell-field">
           <label>移入文件夹</label>
           <select class="shell-input" data-field="folder">
@@ -307,7 +323,7 @@ export function createDesktop({
     showModal((modal, close) => {
       modal.innerHTML = `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-          <input type="text" class="shell-input" data-field="name" value="${folder.name}" style="font-weight:600;" />
+          <input type="text" class="shell-input" data-field="name" value="${escapeHtml(folder.name)}" style="font-weight:600;" />
           <button type="button" class="btn-danger btn-sm" data-act="dissolve">解散文件夹</button>
         </div>
         <div class="desktop-grid" data-field="grid" style="padding:8px 0;"></div>
@@ -379,7 +395,7 @@ export function createDesktop({
       if (running.audioPlaying) {
         const audioBadge = document.createElement('span');
         audioBadge.className = 'app-audio-badge';
-        audioBadge.textContent = '♪';
+        audioBadge.appendChild(createIconEl('volumeHigh', { size: 9, strokeWidth: 2.2 }));
         iconBox.appendChild(audioBadge);
       }
     }
@@ -387,8 +403,9 @@ export function createDesktop({
     const menuBtn = document.createElement('button');
     menuBtn.type = 'button';
     menuBtn.className = 'desktop-item-menu-btn';
-    menuBtn.textContent = '⋯';
+    applyIcon(menuBtn, 'more', { size: 12 });
     menuBtn.title = '管理应用';
+    menuBtn.setAttribute('aria-label', `管理 ${app.manifest?.name || app.id}`);
     menuBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       openAppActionModal(app);
@@ -440,73 +457,113 @@ export function createDesktop({
 
     containerEl.innerHTML = '';
 
-    // 顶部工具条
+    // 顶部轻量化搜索与管理收纳栏
     const toolbar = document.createElement('div');
     toolbar.className = 'desktop-toolbar';
 
     const searchRow = document.createElement('div');
     searchRow.className = 'desktop-search-row';
 
+    const searchBox = document.createElement('div');
+    searchBox.className = 'desktop-search-box';
+    const searchIco = createIconEl('search', { size: 13, className: 'desktop-search-ico' });
     const searchInput = document.createElement('input');
     searchInput.type = 'search';
     searchInput.className = 'desktop-search-input';
-    searchInput.placeholder = '搜索应用名称或简介...';
+    searchInput.placeholder = '搜索应用...';
     searchInput.value = searchQuery;
     searchInput.addEventListener('input', (e) => {
       searchQuery = e.target.value;
       renderGridOnly();
     });
+    searchBox.append(searchIco, searchInput);
 
-    const folderBtn = document.createElement('button');
-    folderBtn.type = 'button';
-    folderBtn.className = 'btn-secondary btn-sm';
-    folderBtn.textContent = '新建文件夹';
-    folderBtn.addEventListener('click', openCreateFolderModal);
+    const moreExpanded = showMoreToolbar || activeCategory !== 'all' || sortMode !== 'default';
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = `btn-secondary btn-sm btn-icon${moreExpanded ? ' is-active' : ''}`;
+    applyIcon(moreBtn, 'sort', { size: 14 });
+    moreBtn.title = moreExpanded ? '收起分类与文件夹操作' : '展开分类、排序与新建文件夹';
+    moreBtn.setAttribute('aria-label', moreBtn.title);
+    moreBtn.addEventListener('click', () => {
+      showMoreToolbar = !moreExpanded;
+      render();
+    });
 
     const installBtn = document.createElement('button');
     installBtn.type = 'button';
-    installBtn.className = 'btn-primary btn-sm';
-    installBtn.textContent = '+ 安装应用';
+    installBtn.className = 'btn-primary btn-sm btn-icon';
+    applyIcon(installBtn, 'plus', { size: 14 });
+    installBtn.title = '安装或覆盖升级应用';
+    installBtn.setAttribute('aria-label', '安装应用');
     installBtn.addEventListener('click', openInstallPickerModal);
 
-    searchRow.append(searchInput, folderBtn, installBtn);
+    searchRow.append(searchBox, moreBtn, installBtn);
+    toolbar.appendChild(searchRow);
 
-    const filterRow = document.createElement('div');
-    filterRow.className = 'desktop-filter-row';
+    if (moreExpanded) {
+      const moreBar = document.createElement('div');
+      moreBar.className = 'desktop-more-bar';
 
-    const chips = document.createElement('div');
-    chips.className = 'category-chips';
-    for (const cat of categories) {
-      const chip = document.createElement('button');
-      chip.type = 'button';
-      chip.className = `category-chip${activeCategory === cat ? ' is-active' : ''}`;
-      chip.textContent = CATEGORY_LABELS[cat] || cat;
-      chip.addEventListener('click', () => {
-        activeCategory = cat;
-        render();
+      const filterRow = document.createElement('div');
+      filterRow.className = 'desktop-filter-row';
+
+      const chips = document.createElement('div');
+      chips.className = 'category-chips';
+      for (const cat of categories) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = `category-chip${activeCategory === cat ? ' is-active' : ''}`;
+        chip.textContent = CATEGORY_LABELS[cat] || cat;
+        chip.addEventListener('click', () => {
+          activeCategory = cat;
+          render();
+        });
+        chips.appendChild(chip);
+      }
+
+      const sortSelect = document.createElement('select');
+      sortSelect.className = 'desktop-sort-select';
+      sortSelect.innerHTML = `
+        <option value="default">默认排序</option>
+        <option value="recent">最近使用</option>
+        <option value="name">按名称</option>
+      `;
+      sortSelect.value = sortMode;
+      sortSelect.addEventListener('change', (e) => {
+        sortMode = e.target.value;
+        renderGridOnly();
       });
-      chips.appendChild(chip);
+
+      const manageActions = document.createElement('div');
+      manageActions.className = 'desktop-manage-actions';
+      const folderBtn = document.createElement('button');
+      folderBtn.type = 'button';
+      folderBtn.className = 'btn-secondary btn-sm';
+      folderBtn.innerHTML = `${iconSvg('folderPlus', { size: 13 })}<span>新建文件夹</span>`;
+      folderBtn.addEventListener('click', openCreateFolderModal);
+      manageActions.appendChild(folderBtn);
+
+      filterRow.append(chips, sortSelect);
+      moreBar.append(filterRow, manageActions);
+      toolbar.appendChild(moreBar);
     }
 
-    const sortSelect = document.createElement('select');
-    sortSelect.className = 'desktop-sort-select';
-    sortSelect.innerHTML = `
-      <option value="default">默认排序</option>
-      <option value="recent">最近使用</option>
-      <option value="name">按名称</option>
-    `;
-    sortSelect.value = sortMode;
-    sortSelect.addEventListener('change', (e) => {
-      sortMode = e.target.value;
-      renderGridOnly();
-    });
-
-    filterRow.append(chips, sortSelect);
-    toolbar.append(searchRow, filterRow);
+    const hero = document.createElement('div');
+    hero.className = 'desktop-hero';
+    const now = new Date();
+    const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    const heroDate = document.createElement('div');
+    heroDate.className = 'desktop-hero-date';
+    heroDate.textContent = `${now.getMonth() + 1}月${now.getDate()}日 · ${weekdays[now.getDay()]}`;
+    const heroSub = document.createElement('div');
+    heroSub.className = 'desktop-hero-sub';
+    heroSub.textContent = `已安装 ${apps.length} 个应用`;
+    hero.append(heroDate, heroSub);
 
     const grid = document.createElement('div');
     grid.className = 'desktop-grid';
-    containerEl.append(toolbar, grid);
+    containerEl.append(toolbar, hero, grid);
 
     function renderGridOnly() {
       grid.innerHTML = '';
@@ -533,6 +590,11 @@ export function createDesktop({
         }
         return true;
       });
+
+      const isSparse = !isFiltering && !moreExpanded && (layout.folders || []).length === 0 && visibleApps.length >= 1 && visibleApps.length <= 3;
+      hero.classList.toggle('hidden', apps.length === 0 || isFiltering || moreExpanded);
+      hero.classList.toggle('is-sparse', isSparse);
+      grid.classList.toggle('desktop-grid--sparse', isSparse);
 
       if (sortMode === 'name') {
         visibleApps.sort((a, b) => (a.manifest?.name || a.id).localeCompare(b.manifest?.name || b.id, 'zh-CN'));

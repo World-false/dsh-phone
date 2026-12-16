@@ -86,6 +86,253 @@ function mergeDesktopLayouts(existing, incoming) {
   };
 }
 
+function normalizeNoteRecord(raw, idx = 0) {
+  const now = Date.now();
+  const obj = raw && typeof raw === 'object' ? raw : { content: String(raw ?? '') };
+  const id = String(obj.id || `migrated_${now}_${idx}`);
+  const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : '未命名便签';
+  const content = typeof obj.content === 'string'
+    ? obj.content
+    : (typeof obj.text === 'string' ? obj.text : '');
+  const tags = Array.isArray(obj.tags)
+    ? obj.tags.map((t) => String(t).trim()).filter(Boolean)
+    : [];
+  return {
+    id,
+    title,
+    content,
+    tags,
+    pinned: Boolean(obj.pinned),
+    createdAt: Number(obj.createdAt) || now,
+    updatedAt: Number(obj.updatedAt) || Number(obj.createdAt) || now,
+  };
+}
+
+function noteSignature(note) {
+  const tags = Array.isArray(note.tags) ? [...note.tags].sort().join(',') : '';
+  return `${note.title || ''}\n${note.content || ''}\n${tags}\n${Boolean(note.pinned)}`;
+}
+
+function stripBackupTitleSuffix(title) {
+  return String(title || '').replace(/(?:（备份副本）)+$/g, '').trim();
+}
+
+function canonicalNoteSignature(note) {
+  const tags = Array.isArray(note.tags) ? [...note.tags].sort().join(',') : '';
+  return `${stripBackupTitleSuffix(note.title) || '未命名便签'}\n${note.content || ''}\n${tags}\n${Boolean(note.pinned)}`;
+}
+
+function mergeNoteLists(curNotes, incNotes) {
+  const result = (Array.isArray(curNotes) ? curNotes : []).map((n, i) => normalizeNoteRecord(n, i));
+  const byId = new Map();
+  const usedIds = new Set();
+  const existingCanonicalSigs = new Set();
+  for (const note of result) {
+    byId.set(note.id, note);
+    usedIds.add(note.id);
+    existingCanonicalSigs.add(canonicalNoteSignature(note));
+  }
+  for (let i = 0; i < (Array.isArray(incNotes) ? incNotes.length : 0); i += 1) {
+    const incoming = normalizeNoteRecord(incNotes[i], i);
+    const existing = byId.get(incoming.id);
+    if (!existing) {
+      result.push(incoming);
+      byId.set(incoming.id, incoming);
+      usedIds.add(incoming.id);
+      existingCanonicalSigs.add(canonicalNoteSignature(incoming));
+      continue;
+    }
+    if (noteSignature(existing) === noteSignature(incoming)) {
+      continue;
+    }
+    // 重复导入同一份备份时，如果相同规范内容的备份副本已经存在，不再生成 _backup_1 / _backup_2
+    const incCanonical = canonicalNoteSignature(incoming);
+    if (existingCanonicalSigs.has(incCanonical)) {
+      continue;
+    }
+    let copyId = `${incoming.id}_backup`;
+    let seq = 1;
+    while (usedIds.has(copyId)) {
+      copyId = `${incoming.id}_backup_${seq++}`;
+    }
+    const baseTitle = stripBackupTitleSuffix(incoming.title) || '未命名便签';
+    const copyTitle = `${baseTitle}（备份副本）`;
+    const copyNote = {
+      ...incoming,
+      id: copyId,
+      title: copyTitle,
+    };
+    result.push(copyNote);
+    usedIds.add(copyId);
+    existingCanonicalSigs.add(incCanonical);
+  }
+  return result;
+}
+
+function trackMergeKey(track) {
+  if (!track || typeof track !== 'object') return String(track || '');
+  if (track.platform && track.id) return `net:${track.platform}:${track.id}`;
+  if (track.sourceType && track.id) return `${track.sourceType}:${track.id}`;
+  if (track.id) return `id:${track.id}`;
+  return `meta:${track.title || ''}:${track.artist || ''}`;
+}
+
+function normalizeTrackRecord(raw, idx = 0) {
+  if (typeof raw === 'string') {
+    return {
+      id: `track_${idx}_${Date.now()}`,
+      title: raw,
+      artist: '历史导入',
+      sourceType: 'legacy',
+      src: '',
+    };
+  }
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  return {
+    ...obj,
+    id: String(obj.id || `track_${idx}_${Date.now()}`),
+    title: String(obj.title || obj.name || '未知曲目'),
+    artist: String(obj.artist || obj.singer || '未知歌手'),
+  };
+}
+
+function mergeTrackLists(curList, incList) {
+  const out = [];
+  const seen = new Set();
+  for (const item of [...(Array.isArray(curList) ? curList : []), ...(Array.isArray(incList) ? incList : [])]) {
+    if (item && typeof item === 'object') {
+      if (item.sessionOnlyLocal === true) continue;
+      if (item.sourceType === 'picked' && !item.persistentLocal && !item.storageFile) continue;
+    }
+    const norm = normalizeTrackRecord(item, out.length);
+    const key = trackMergeKey(norm);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(norm);
+  }
+  return out;
+}
+
+function normalizeHongguoHistoryItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const seriesId = String(raw.seriesId || raw.dramaId || raw.id || '');
+  if (!seriesId) return null;
+  return {
+    seriesId,
+    title: String(raw.title || raw.name || seriesId),
+    cover: String(raw.cover || ''),
+    episodes: Number(raw.episodes || raw.totalEpisodes || 0) || 0,
+    episodeId: String(raw.episodeId || ''),
+    number: Number(raw.number || raw.ep || 1) || 1,
+    position: Number(raw.position || 0) || 0,
+    updatedAt: Number(raw.updatedAt || Date.now()) || Date.now(),
+  };
+}
+
+function mergeHongguoHistoryLists(curList, incList) {
+  const bySeries = new Map();
+  for (const raw of [...(Array.isArray(curList) ? curList : []), ...(Array.isArray(incList) ? incList : [])]) {
+    const item = normalizeHongguoHistoryItem(raw);
+    if (!item) continue;
+    const prev = bySeries.get(item.seriesId);
+    if (!prev || item.updatedAt > prev.updatedAt || (item.updatedAt === prev.updatedAt && item.position > prev.position)) {
+      bySeries.set(item.seriesId, item);
+    }
+  }
+  return Array.from(bySeries.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function mergeAppKvMaps(appId, curRaw, incRaw) {
+  if (!isPlainObject(curRaw)) {
+    throw createBackupError('STORAGE_CORRUPTED', `应用 ${appId || '未知'} 本地存储结构异常，已停止合并以保护原有数据`, 500);
+  }
+  if (!isPlainObject(incRaw)) {
+    throw createBackupError('INVALID_BACKUP', `备份中的应用 ${appId || '未知'} 存储格式无效`);
+  }
+  const cur = { ...curRaw };
+  const inc = incRaw;
+  const merged = { ...inc, ...cur };
+
+  if (appId === 'note-book') {
+    if (cur.notes_v1 !== undefined && cur.notes_v1 !== null) {
+      if (!isPlainObject(cur.notes_v1) || !Array.isArray(cur.notes_v1.notes)) {
+        throw createBackupError('STORAGE_CORRUPTED', '本地便签数据 (notes_v1) 结构异常，已停止合并以保护原有数据', 500);
+      }
+    }
+    if (inc.notes_v1 !== undefined && inc.notes_v1 !== null) {
+      if (!isPlainObject(inc.notes_v1) || !Array.isArray(inc.notes_v1.notes)) {
+        throw createBackupError('INVALID_BACKUP', '备份便签数据 (notes_v1) 结构无效');
+      }
+    }
+    if (cur.notes_v1 && inc.notes_v1) {
+      merged.notes_v1 = {
+        initialized: true,
+        notes: mergeNoteLists(cur.notes_v1.notes, inc.notes_v1.notes),
+      };
+    }
+  }
+  if (appId === 'music') {
+    if (cur.music_prefs_v2 !== undefined && cur.music_prefs_v2 !== null) {
+      if (!isPlainObject(cur.music_prefs_v2) || (cur.music_prefs_v2.favorites !== undefined && !Array.isArray(cur.music_prefs_v2.favorites))) {
+        throw createBackupError('STORAGE_CORRUPTED', '本地音乐偏好 (music_prefs_v2) 结构异常，已停止合并以保护原有数据', 500);
+      }
+    }
+    if (inc.music_prefs_v2 !== undefined && inc.music_prefs_v2 !== null) {
+      if (!isPlainObject(inc.music_prefs_v2) || (inc.music_prefs_v2.favorites !== undefined && !Array.isArray(inc.music_prefs_v2.favorites))) {
+        throw createBackupError('INVALID_BACKUP', '备份音乐偏好 (music_prefs_v2) 结构无效');
+      }
+    }
+    if (cur.music_prefs_v2 && inc.music_prefs_v2) {
+      merged.music_prefs_v2 = {
+        loopTrack: typeof cur.music_prefs_v2.loopTrack === 'boolean'
+          ? cur.music_prefs_v2.loopTrack
+          : Boolean(inc.music_prefs_v2.loopTrack),
+        bgKeepAliveWanted: typeof cur.music_prefs_v2.bgKeepAliveWanted === 'boolean'
+          ? cur.music_prefs_v2.bgKeepAliveWanted
+          : Boolean(inc.music_prefs_v2.bgKeepAliveWanted),
+        favorites: mergeTrackLists(cur.music_prefs_v2.favorites, inc.music_prefs_v2.favorites),
+      };
+    }
+  }
+  if (appId === 'hongguo') {
+    const checkHongguoState = (st, code, label, statusCode = 400) => {
+      if (st === undefined || st === null) return;
+      if (!isPlainObject(st)) {
+        throw createBackupError(code, `${label} (hongguo_state_v1) 结构异常`, statusCode);
+      }
+      if (st.history !== undefined) {
+        if (
+          !isPlainObject(st.history) ||
+          (st.history.hongguo !== undefined && !Array.isArray(st.history.hongguo)) ||
+          (st.history.hghub !== undefined && !Array.isArray(st.history.hghub))
+        ) {
+          throw createBackupError(code, `${label}观看历史 (hongguo_state_v1.history) 结构异常`, statusCode);
+        }
+      }
+    };
+    checkHongguoState(cur.hongguo_state_v1, 'STORAGE_CORRUPTED', '本地红果数据', 500);
+    checkHongguoState(inc.hongguo_state_v1, 'INVALID_BACKUP', '备份红果数据', 400);
+    if (cur.hongguo_state_v1 && inc.hongguo_state_v1) {
+      const curHist = cur.hongguo_state_v1.history || {};
+      const incHist = inc.hongguo_state_v1.history || {};
+      merged.hongguo_state_v1 = {
+        version: 1,
+        source: cur.hongguo_state_v1.source || inc.hongguo_state_v1.source || 'hongguo',
+        rate: Number(cur.hongguo_state_v1.rate || inc.hongguo_state_v1.rate || 1) || 1,
+        history: {
+          hongguo: mergeHongguoHistoryLists(curHist.hongguo, incHist.hongguo),
+          hghub: mergeHongguoHistoryLists(curHist.hghub, incHist.hghub),
+        },
+      };
+    }
+  }
+  return merged;
+}
+
 function classifyLegacyItem(relPosix, contentBuf) {
   const lower = relPosix.toLowerCase();
   const ext = path.extname(lower);
@@ -143,7 +390,11 @@ function classifyLegacyItem(relPosix, contentBuf) {
     lower.includes('video') ||
     lower.includes('drama') ||
     lower.includes('favorites') ||
-    (parsedJson && (Array.isArray(parsedJson.history) || Array.isArray(parsedJson.videos) || Array.isArray(parsedJson.favorites)))
+    (parsedJson &&
+      (Array.isArray(parsedJson.history) ||
+        (parsedJson.history && typeof parsedJson.history === 'object') ||
+        Array.isArray(parsedJson.videos) ||
+        Array.isArray(parsedJson.favorites)))
   ) {
     return {
       targetAppId: 'hongguo',
@@ -168,10 +419,12 @@ export function createBackupManager({
   dataDir,
   zip = defaultZip,
   fsSafe = defaultFsSafe,
+  fsOps = fs,
   configStore,
   storageManager,
   permissionEngine,
   appManager,
+  hooks,
 } = {}) {
   if (!dataDir || typeof dataDir !== 'string') {
     throw createBackupError('INVALID_PARAMS', 'dataDir 不能为空');
@@ -181,7 +434,7 @@ export function createBackupManager({
 
   async function exportBackup({ includeCache = false, saveToDisk = true } = {}) {
     const entries = [];
-    const topFiles = ['config.json', 'desktop-layout.json', 'window-state.json', 'apps-meta.json'];
+    const topFiles = ['config.json', 'desktop-layout.json', 'window-state.json', 'apps-meta.json', 'app-volumes.json'];
     for (const fileName of topFiles) {
       const fullPath = path.join(dataDir, fileName);
       if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
@@ -236,7 +489,12 @@ export function createBackupManager({
     };
   }
 
-  async function importBackup(zipBufferOrPath, { strategy = 'merge' } = {}) {
+  async function importBackup(zipBufferOrPath, options) {
+    const strategy = options?.strategy ?? (
+      zipBufferOrPath && typeof zipBufferOrPath === 'object' && !Buffer.isBuffer(zipBufferOrPath) && !(zipBufferOrPath instanceof Uint8Array)
+        ? (zipBufferOrPath.strategy || 'merge')
+        : 'merge'
+    );
     if (!VALID_IMPORT_STRATEGIES.has(strategy)) {
       throw createBackupError('INVALID_PARAMS', `不支持的导入冲突策略: ${strategy}（仅支持 overwrite/skip/merge）`);
     }
@@ -269,85 +527,284 @@ export function createBackupManager({
     }
 
     const allowedPrefixes = ['permissions/', 'apps-installed/', 'storage/', 'cache/'];
-    const allowedTopFiles = new Set(['config.json', 'desktop-layout.json', 'window-state.json', 'apps-meta.json']);
+    const allowedTopFiles = new Set(['config.json', 'desktop-layout.json', 'window-state.json', 'apps-meta.json', 'app-volumes.json']);
+    const fileEntries = entries.filter((e) => !e.isDirectory);
+    const entryNames = new Set(fileEntries.map((e) => e.name));
+
+    // 校验清单与包内实际内容的一致性，拒绝明显残缺、计数不符或仅含清单的空壳覆盖恢复
+    if (manifest.fileCount !== undefined) {
+      if (!Number.isInteger(manifest.fileCount) || manifest.fileCount < 1 || fileEntries.length !== manifest.fileCount) {
+        throw createBackupError(
+          'INVALID_BACKUP',
+          `备份包文件不完整：清单声明 ${manifest.fileCount} 个文件，实际为 ${fileEntries.length} 个`
+        );
+      }
+    }
+    if (Array.isArray(manifest.appIds) && manifest.appIds.length > 0) {
+      const missingApps = manifest.appIds.filter((id) => !entryNames.has(`apps-installed/${id}/manifest.json`));
+      if (missingApps.length > 0) {
+        throw createBackupError(
+          'INVALID_BACKUP',
+          `备份包缺少清单声明的应用内容：${missingApps.join(', ')}`
+        );
+      }
+    }
+    const recognizedDataCount = fileEntries.filter(
+      (e) =>
+        e.name !== 'backup-manifest.json' &&
+        (allowedTopFiles.has(e.name) || allowedPrefixes.some((p) => e.name.startsWith(p)))
+    ).length;
+    if (strategy === 'overwrite' && recognizedDataCount === 0 && manifest.allowEmptyOverwrite !== true) {
+      throw createBackupError(
+        'INVALID_BACKUP',
+        '备份包仅包含清单文件，缺少配置与应用数据，已拒绝覆盖恢复以保护现有数据'
+      );
+    }
+
+    // 预校验 JSON 条目完整性，避免写到一半才因损坏包报错
+    for (const entry of entries) {
+      if (entry.isDirectory || entry.name === 'backup-manifest.json') continue;
+      if (
+        allowedTopFiles.has(entry.name) ||
+        (entry.name.startsWith('permissions/') && entry.name.endsWith('.json')) ||
+        (entry.name.startsWith('storage/') && entry.name.endsWith('/kv.json')) ||
+        (entry.name.startsWith('apps-installed/') && entry.name.endsWith('/manifest.json'))
+      ) {
+        try {
+          const parsed = JSON.parse(entry.data.toString('utf8'));
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('JSON 根节点必须为对象');
+          }
+        } catch {
+          throw createBackupError('INVALID_BACKUP', `备份条目 JSON 损坏：${entry.name}`);
+        }
+      }
+    }
+
+    await hooks?.onBeforeImport?.({ strategy, manifest });
 
     const restoredFiles = [];
     const skippedFiles = [];
     const resolvedDataDir = path.resolve(dataDir);
+    const txId = `${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+    const stageDir = path.join(resolvedDataDir, `.restore-stage-${txId}`);
+    const backupDir = path.join(resolvedDataDir, `.restore-backup-${txId}`);
 
-    for (const entry of entries) {
-      if (entry.isDirectory || entry.name === 'backup-manifest.json') continue;
-      const isAllowedTop = allowedTopFiles.has(entry.name);
-      const isAllowedSub = allowedPrefixes.some((p) => entry.name.startsWith(p));
-      if (!isAllowedTop && !isAllowedSub) {
-        continue;
+    const stageTargets = []; // { relPosix, stagedPath, livePath, isTopDirReplace }
+    const movedBackups = []; // { livePath, backupPath, existed, createdNew }
+
+    const readExistingJsonStrict = (filePath, relName) => {
+      let rawText;
+      try {
+        rawText = fsOps.readFileSync(filePath, 'utf8');
+      } catch (readErr) {
+        throw createBackupError('STORAGE_CORRUPTED', `读取已有数据失败（${relName}）：${readErr?.message || 'IO 错误'}`, 500);
       }
-
-      const targetPath = fsSafe.resolveSafePath(resolvedDataDir, entry.name);
-      const exists = fs.existsSync(targetPath);
-
-      if (exists && strategy === 'skip') {
-        skippedFiles.push(entry.name);
-        continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        throw createBackupError('STORAGE_CORRUPTED', `已有数据文件 JSON 损坏（${relName}），已停止合并以保护原数据`, 500);
       }
-
-      if (exists && strategy === 'merge') {
-        if (entry.name === 'desktop-layout.json') {
-          const cur = fsSafe.readJsonSafe(targetPath, {});
-          const inc = JSON.parse(entry.data.toString('utf8'));
-          fsSafe.writeJsonAtomic(targetPath, mergeDesktopLayouts(cur, inc));
-          restoredFiles.push(entry.name);
-          continue;
-        }
-        if (entry.name === 'config.json' || entry.name === 'window-state.json' || entry.name === 'apps-meta.json') {
-          const cur = fsSafe.readJsonSafe(targetPath, {});
-          const inc = JSON.parse(entry.data.toString('utf8'));
-          fsSafe.writeJsonAtomic(targetPath, deepMergeObjects(cur, inc));
-          restoredFiles.push(entry.name);
-          continue;
-        }
-        if (entry.name.startsWith('permissions/') && entry.name.endsWith('.json')) {
-          const cur = fsSafe.readJsonSafe(targetPath, {});
-          const inc = JSON.parse(entry.data.toString('utf8'));
-          const mergedPerms = { ...(inc.permissions || {}), ...(cur.permissions || {}) };
-          fsSafe.writeJsonAtomic(targetPath, {
-            ...inc,
-            ...cur,
-            permissions: mergedPerms,
-            updatedAt: new Date().toISOString(),
-          });
-          restoredFiles.push(entry.name);
-          continue;
-        }
-        if (entry.name.startsWith('storage/') && entry.name.endsWith('/kv.json')) {
-          const cur = fsSafe.readJsonSafe(targetPath, {});
-          const inc = JSON.parse(entry.data.toString('utf8'));
-          fsSafe.writeJsonAtomic(targetPath, { ...inc, ...cur });
-          restoredFiles.push(entry.name);
-          continue;
-        }
-        // 已存在的安装代码或普通文件在 merge 模式下保留本地已有版本，缺失文件继续补齐
-        skippedFiles.push(entry.name);
-        continue;
+      if (!isPlainObject(parsed)) {
+        throw createBackupError('STORAGE_CORRUPTED', `已有数据文件根节点异常（${relName}），已停止合并以保护原数据`, 500);
       }
-
-      fsSafe.ensureDir(path.dirname(targetPath));
-      fs.writeFileSync(targetPath, entry.data);
-      restoredFiles.push(entry.name);
-    }
-
-    if (typeof configStore?.load === 'function') {
-      await configStore.load();
-    }
-
-    return {
-      strategy,
-      manifest,
-      restoredFiles,
-      skippedFiles,
-      restoredCount: restoredFiles.length,
-      skippedCount: skippedFiles.length,
+      return parsed;
     };
+
+    const writeStagedFile = (targetPath, buf) => {
+      fsOps.mkdirSync(path.dirname(targetPath), { recursive: true });
+      fsOps.writeFileSync(targetPath, buf);
+    };
+
+    const writeStagedJson = (targetPath, obj) => {
+      writeStagedFile(targetPath, Buffer.from(`${JSON.stringify(obj, null, 2)}\n`, 'utf8'));
+    };
+
+    try {
+      fsOps.mkdirSync(stageDir, { recursive: true });
+
+      if (strategy === 'overwrite') {
+        const managedRoots = ['permissions', 'apps-installed', 'storage', ...(manifest.includeCache ? ['cache'] : [])];
+        for (const rootName of managedRoots) {
+          fsOps.mkdirSync(path.join(stageDir, rootName), { recursive: true });
+          stageTargets.push({
+            relPosix: rootName,
+            stagedPath: path.join(stageDir, rootName),
+            livePath: path.join(resolvedDataDir, rootName),
+            isTopDirReplace: true,
+          });
+        }
+      }
+
+      const seenTopLevelFiles = new Set();
+      for (const entry of entries) {
+        if (entry.isDirectory || entry.name === 'backup-manifest.json') continue;
+        const isAllowedTop = allowedTopFiles.has(entry.name);
+        const isAllowedSub = allowedPrefixes.some((p) => entry.name.startsWith(p));
+        if (!isAllowedTop && !isAllowedSub) continue;
+
+        const liveTargetPath = fsSafe.resolveSafePath(resolvedDataDir, entry.name);
+        const stagedTargetPath = fsSafe.resolveSafePath(stageDir, entry.name);
+        const exists = fsOps.existsSync(liveTargetPath);
+
+        if (strategy !== 'overwrite' && exists && strategy === 'skip') {
+          skippedFiles.push(entry.name);
+          continue;
+        }
+
+        if (strategy !== 'overwrite' && exists && strategy === 'merge') {
+          if (entry.name === 'desktop-layout.json') {
+            const cur = readExistingJsonStrict(liveTargetPath, entry.name);
+            const inc = JSON.parse(entry.data.toString('utf8'));
+            writeStagedJson(stagedTargetPath, mergeDesktopLayouts(cur, inc));
+            restoredFiles.push(entry.name);
+            stageTargets.push({ relPosix: entry.name, stagedPath: stagedTargetPath, livePath: liveTargetPath });
+            continue;
+          }
+          if (
+            entry.name === 'config.json' ||
+            entry.name === 'window-state.json' ||
+            entry.name === 'apps-meta.json' ||
+            entry.name === 'app-volumes.json'
+          ) {
+            const cur = readExistingJsonStrict(liveTargetPath, entry.name);
+            const inc = JSON.parse(entry.data.toString('utf8'));
+            writeStagedJson(stagedTargetPath, deepMergeObjects(cur, inc));
+            restoredFiles.push(entry.name);
+            stageTargets.push({ relPosix: entry.name, stagedPath: stagedTargetPath, livePath: liveTargetPath });
+            continue;
+          }
+          if (entry.name.startsWith('permissions/') && entry.name.endsWith('.json')) {
+            const cur = readExistingJsonStrict(liveTargetPath, entry.name);
+            const inc = JSON.parse(entry.data.toString('utf8'));
+            const mergedPerms = { ...(inc.permissions || {}), ...(cur.permissions || {}) };
+            writeStagedJson(stagedTargetPath, {
+              ...inc,
+              ...cur,
+              permissions: mergedPerms,
+              updatedAt: new Date().toISOString(),
+            });
+            restoredFiles.push(entry.name);
+            stageTargets.push({ relPosix: entry.name, stagedPath: stagedTargetPath, livePath: liveTargetPath });
+            continue;
+          }
+          if (entry.name.startsWith('storage/') && entry.name.endsWith('/kv.json')) {
+            const cur = readExistingJsonStrict(liveTargetPath, entry.name);
+            const inc = JSON.parse(entry.data.toString('utf8'));
+            const appIdMatch = entry.name.match(/^storage\/([^/]+)\/kv\.json$/);
+            const targetAppId = appIdMatch ? appIdMatch[1] : '';
+            writeStagedJson(stagedTargetPath, mergeAppKvMaps(targetAppId, cur, inc));
+            restoredFiles.push(entry.name);
+            stageTargets.push({ relPosix: entry.name, stagedPath: stagedTargetPath, livePath: liveTargetPath });
+            continue;
+          }
+          skippedFiles.push(entry.name);
+          continue;
+        }
+
+        // overwrite 模式或新文件补齐：先完整写入暂存区，若空间不足不会破坏现网数据
+        writeStagedFile(stagedTargetPath, entry.data);
+        restoredFiles.push(entry.name);
+        if (strategy === 'overwrite') {
+          if (isAllowedTop && !seenTopLevelFiles.has(entry.name)) {
+            seenTopLevelFiles.add(entry.name);
+            stageTargets.push({ relPosix: entry.name, stagedPath: stagedTargetPath, livePath: liveTargetPath });
+          }
+        } else {
+          stageTargets.push({ relPosix: entry.name, stagedPath: stagedTargetPath, livePath: liveTargetPath });
+        }
+      }
+
+      // 提交阶段：先把将被替换的现网目录/文件挪入 .restore-backup-*，再把暂存区原子挪入现网目录
+      fsOps.mkdirSync(backupDir, { recursive: true });
+      for (const item of stageTargets) {
+        const backupPath = fsSafe.resolveSafePath(backupDir, item.relPosix);
+        const existed = fsOps.existsSync(item.livePath);
+        if (existed) {
+          fsOps.mkdirSync(path.dirname(backupPath), { recursive: true });
+          fsOps.renameSync(item.livePath, backupPath);
+        }
+        movedBackups.push({
+          livePath: item.livePath,
+          backupPath,
+          existed,
+          createdNew: false,
+        });
+        fsOps.mkdirSync(path.dirname(item.livePath), { recursive: true });
+        fsOps.renameSync(item.stagedPath, item.livePath);
+        movedBackups[movedBackups.length - 1].createdNew = true;
+      }
+
+      if (typeof configStore?.load === 'function') {
+        await configStore.load();
+      }
+      await hooks?.onAfterImport?.({ strategy, manifest, restoredFiles });
+
+      try { fsOps.rmSync(backupDir, { recursive: true, force: true }); } catch {}
+      try { fsOps.rmSync(stageDir, { recursive: true, force: true }); } catch {}
+
+      return {
+        strategy,
+        manifest,
+        restoredFiles,
+        skippedFiles,
+        restoredCount: restoredFiles.length,
+        skippedCount: skippedFiles.length,
+      };
+    } catch (err) {
+      // 提交失败立即按逆序回滚现网旧数据；若回滚再次遇到占用或移动失败，严禁删除 backupDir
+      const rollbackFailures = [];
+      for (let i = movedBackups.length - 1; i >= 0; i -= 1) {
+        const rec = movedBackups[i];
+        try {
+          if (rec.createdNew && fsOps.existsSync(rec.livePath)) {
+            fsOps.rmSync(rec.livePath, { recursive: true, force: true });
+          }
+        } catch (rbErr) {
+          rollbackFailures.push({
+            step: 'remove_partial',
+            livePath: rec.livePath,
+            backupPath: rec.backupPath,
+            error: rbErr?.message || String(rbErr),
+          });
+        }
+        try {
+          if (rec.existed && fsOps.existsSync(rec.backupPath)) {
+            fsOps.mkdirSync(path.dirname(rec.livePath), { recursive: true });
+            fsOps.renameSync(rec.backupPath, rec.livePath);
+          }
+        } catch (rbErr) {
+          rollbackFailures.push({
+            step: 'restore_backup',
+            livePath: rec.livePath,
+            backupPath: rec.backupPath,
+            error: rbErr?.message || String(rbErr),
+          });
+        }
+      }
+      try { fsOps.rmSync(stageDir, { recursive: true, force: true }); } catch {}
+      if (rollbackFailures.length === 0) {
+        try { fsOps.rmSync(backupDir, { recursive: true, force: true }); } catch {}
+      }
+      if (movedBackups.length > 0 && typeof configStore?.load === 'function') {
+        try {
+          await configStore.load();
+        } catch {}
+      }
+      if (rollbackFailures.length > 0) {
+        const rbErrOut = createBackupError(
+          'RESTORE_ROLLBACK_INCOMPLETE',
+          `恢复失败且自动回滚未能完整恢复（原错误：${err?.message || '写入或替换失败'}）。已保留未恢复的原始数据副本于：${backupDir}`,
+          500
+        );
+        rbErrOut.backupDir = backupDir;
+        rbErrOut.rollbackFailures = rollbackFailures;
+        rbErrOut.cause = err;
+        throw rbErrOut;
+      }
+      throw err;
+    }
   }
 
   async function scanOldPluginData(oldDirPath) {
@@ -457,35 +914,57 @@ export function createBackupManager({
               ? parsed
               : Array.isArray(parsed?.notes)
                 ? parsed.notes
-                : null;
+                : Array.isArray(parsed?.notes_v1?.notes)
+                  ? parsed.notes_v1.notes
+                  : null;
             if (incomingNotes) {
-              const existing = (await storageManager.getValue(destAppId, 'notes')) || [];
-              const existingList = Array.isArray(existing) ? existing : [];
-              const seenIds = new Set(existingList.map((n) => n?.id).filter(Boolean));
-              const merged = [...existingList];
-              for (const n of incomingNotes) {
-                if (n && typeof n === 'object' && n.id && seenIds.has(n.id)) continue;
-                merged.push(n);
-              }
-              await storageManager.setValue(destAppId, 'notes', merged);
+              const curState = await storageManager.getValue(destAppId, 'notes_v1');
+              const existingList = Array.isArray(curState?.notes) ? curState.notes : [];
+              const mergedNotes = mergeNoteLists(existingList, incomingNotes);
+              await storageManager.setValue(destAppId, 'notes_v1', {
+                initialized: true,
+                notes: mergedNotes,
+              });
             }
           } else if (destAppId === 'music') {
             const incomingTracks = Array.isArray(parsed)
               ? parsed
-              : parsed?.playlist || parsed?.tracks || parsed?.songs || null;
+              : parsed?.favorites || parsed?.playlist || parsed?.tracks || parsed?.songs || parsed?.music_prefs_v2?.favorites || null;
             if (Array.isArray(incomingTracks)) {
-              const existing = (await storageManager.getValue(destAppId, 'playlist')) || [];
-              const merged = [...(Array.isArray(existing) ? existing : []), ...incomingTracks];
-              await storageManager.setValue(destAppId, 'playlist', merged);
+              const curPrefs = await storageManager.getValue(destAppId, 'music_prefs_v2');
+              const existingFavs = Array.isArray(curPrefs?.favorites) ? curPrefs.favorites : [];
+              const mergedFavs = mergeTrackLists(existingFavs, incomingTracks);
+              await storageManager.setValue(destAppId, 'music_prefs_v2', {
+                loopTrack: Boolean(curPrefs?.loopTrack),
+                bgKeepAliveWanted: Boolean(curPrefs?.bgKeepAliveWanted),
+                favorites: mergedFavs,
+              });
             }
           } else if (destAppId === 'hongguo' && parsed && typeof parsed === 'object') {
-            if (Array.isArray(parsed.history)) {
-              const existing = (await storageManager.getValue(destAppId, 'history')) || [];
-              await storageManager.setValue(destAppId, 'history', [...(Array.isArray(existing) ? existing : []), ...parsed.history]);
-            }
-            if (Array.isArray(parsed.favorites)) {
-              const existing = (await storageManager.getValue(destAppId, 'favorites')) || [];
-              await storageManager.setValue(destAppId, 'favorites', [...(Array.isArray(existing) ? existing : []), ...parsed.favorites]);
+            const curState = (await storageManager.getValue(destAppId, 'hongguo_state_v1')) || {};
+            const curHist = curState.history && typeof curState.history === 'object' ? curState.history : {};
+            const incomingHongguo = Array.isArray(parsed.history)
+              ? parsed.history
+              : Array.isArray(parsed?.history?.hongguo)
+                ? parsed.history.hongguo
+                : Array.isArray(parsed?.hongguo_state_v1?.history?.hongguo)
+                  ? parsed.hongguo_state_v1.history.hongguo
+                  : [];
+            const incomingHghub = Array.isArray(parsed?.history?.hghub)
+              ? parsed.history.hghub
+              : Array.isArray(parsed?.hongguo_state_v1?.history?.hghub)
+                ? parsed.hongguo_state_v1.history.hghub
+                : [];
+            if (incomingHongguo.length > 0 || incomingHghub.length > 0) {
+              await storageManager.setValue(destAppId, 'hongguo_state_v1', {
+                version: 1,
+                source: curState.source || parsed.source || 'hongguo',
+                rate: Number(curState.rate || parsed.rate || 1) || 1,
+                history: {
+                  hongguo: mergeHongguoHistoryLists(curHist.hongguo, incomingHongguo),
+                  hghub: mergeHongguoHistoryLists(curHist.hghub, incomingHghub),
+                },
+              });
             }
           }
           const kvKey = `migrated_${item.relPath.replace(/[^a-zA-Z0-9_-]/g, '_')}`;

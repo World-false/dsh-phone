@@ -9,6 +9,8 @@ export function readHostEnv() {
     port: Number(process.env.DSH_PHONE_PORT || 0),
     ipcToken: process.env.DSH_PHONE_IPC_TOKEN || '',
     dataDir: process.env.DSH_PHONE_DATA_DIR || '',
+    cacheDir: process.env.DSH_PHONE_CACHE_DIR || '',
+    cacheLimitBytes: Number(process.env.DSH_PHONE_CACHE_LIMIT_BYTES || 0) || 0,
     hostUrl: process.env.DSH_PHONE_HOST_URL || '',
   };
 }

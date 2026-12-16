@@ -1,16 +1,28 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">
   <defs>
-    <linearGradient id="mu-bg" x1="8" y1="8" x2="88" y2="88" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ec4899"/>
-      <stop offset="55%" stop-color="#8b5cf6"/>
-      <stop offset="100%" stop-color="#4f46e5"/>
+    <linearGradient id="mu-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4338ca"/>
+      <stop offset="52%" stop-color="#2e1f6e"/>
+      <stop offset="100%" stop-color="#17123b"/>
     </linearGradient>
-    <linearGradient id="mu-note" x1="34" y1="22" x2="68" y2="72" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="100%" stop-color="#e0e7ff"/>
+    <radialGradient id="mu-glow" cx="0.28" cy="0.24" r="0.72">
+      <stop offset="0%" stop-color="#f472b6" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#4338ca" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mu-disc" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="mu-core" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fb7185"/>
+      <stop offset="100%" stop-color="#e11d48"/>
     </linearGradient>
   </defs>
-  <rect x="6" y="6" width="84" height="84" rx="22" fill="url(#mu-bg)"/>
-  <circle cx="48" cy="48" r="29" fill="#0f172a" fill-opacity="0.22"/>
-  <path d="M43 30v29.5a8.5 8.5 0 1 1-5-7.7V34l28-6v24.5a8.5 8.5 0 1 1-5-7.7V36.4L43 40.3V30z" fill="url(#mu-note)"/>
+  <rect x="0" y="0" width="96" height="96" rx="22" fill="url(#mu-bg)"/>
+  <rect x="0" y="0" width="96" height="96" rx="22" fill="url(#mu-glow)"/>
+  <rect x="1" y="1" width="94" height="94" rx="21" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="1.5"/>
+  <circle cx="48" cy="48" r="30" fill="url(#mu-disc)" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1.5"/>
+  <circle cx="48" cy="48" r="22" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1.2"/>
+  <circle cx="48" cy="48" r="13.5" fill="url(#mu-core)"/>
+  <path d="M53.5 31.5v20.2a6.4 6.4 0 1 1-4.2-6V35.2l13.2-3.4v15.4a6.4 6.4 0 1 1-4.2-6V37.1l-4.8 1.2z" fill="#ffffff" transform="translate(-5 2) scale(0.92)"/>
 </svg>

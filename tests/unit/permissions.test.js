@@ -333,3 +333,79 @@ test('源码明文反混淆检查：正常脚本通过，单行丑化与常见�
     (err) => err && err.code === 'OBFUSCATED_CODE'
   );
 });
+
+test('allow_once 一次性授权令牌：单次消耗、跨应用/跨权限隔离与撤回后立即失效', (t) => {
+  const { permissionEngine } = createKernel(t);
+  const manifest = buildSampleManifest();
+  permissionEngine.initAppPermissions('demo-app', manifest, {
+    'dsh.fillInput': 'ask',
+    'storage.private': 'ask',
+  });
+
+  // 1. issue token via allow_once decision for single-use permission
+  const onceFill = permissionEngine.recordPromptDecision('demo-app', manifest, 'dsh.fillInput', 'allow_once');
+  assert.ok(onceFill.grantToken);
+
+  const check1 = permissionEngine.checkPermission('demo-app', manifest, 'dsh.fillInput', {
+    grantToken: onceFill.grantToken,
+    consumeGrant: true,
+  });
+  assert.equal(check1.allowed, true);
+  assert.equal(check1.grantUsed, true);
+
+  // Second consumption of single-use grant fails
+  const check2 = permissionEngine.checkPermission('demo-app', manifest, 'dsh.fillInput', {
+    grantToken: onceFill.grantToken,
+    consumeGrant: true,
+  });
+  assert.equal(check2.allowed, false);
+
+  // Wrong appId or wrong permission rejected even on fresh token
+  permissionEngine.initAppPermissions('other-app', manifest, { 'storage.private': 'deny' });
+  const onceStorage = permissionEngine.recordPromptDecision('demo-app', manifest, 'storage.private', 'allow_once');
+  const wrongApp = permissionEngine.checkPermission('other-app', manifest, 'storage.private', {
+    grantToken: onceStorage.grantToken,
+  });
+  assert.equal(wrongApp.allowed, false);
+  const wrongPerm = permissionEngine.checkPermission('demo-app', manifest, 'dsh.fillInput', {
+    grantToken: onceStorage.grantToken,
+  });
+  assert.equal(wrongPerm.allowed, false);
+
+  // Revocation clears remaining one-time grants
+  permissionEngine.updateAppPermissions('demo-app', manifest, {
+    permissions: { 'storage.private': 'deny' },
+  });
+  const afterRevoke = permissionEngine.checkPermission('demo-app', manifest, 'storage.private', {
+    grantToken: onceStorage.grantToken,
+  });
+  assert.equal(afterRevoke.allowed, false);
+});
+
+test('修改无关权限不误清其他权限的一次性凭证，历史拒绝+允许继续询问后再允许仍可发证', (t) => {
+  const { permissionEngine } = createKernel(t);
+  const manifest = buildSampleManifest();
+  permissionEngine.initAppPermissions('demo-app', manifest, {
+    'dsh.fillInput': 'ask',
+    'storage.private': 'deny',
+  }, true);
+
+  // 1. storage.private 处于 deny 且 promptAfterDeny=true 时，再次 allow_once 应正常发证且不改永久态
+  const rePrompted = permissionEngine.checkPermission('demo-app', manifest, 'storage.private');
+  assert.equal(rePrompted.allowed, false);
+  assert.equal(rePrompted.shouldPrompt, true);
+
+  const onceStorage = permissionEngine.recordPromptDecision('demo-app', manifest, 'storage.private', 'allow_once');
+  assert.ok(onceStorage.grantToken);
+  assert.equal(permissionEngine.getAppPermissions('demo-app', manifest).permissions['storage.private'], 'deny');
+
+  // 2. 更新无关权限 dsh.fillInput 为 deny，不得清理 storage.private 的一次性凭证
+  permissionEngine.updateAppPermissions('demo-app', manifest, {
+    permissions: { 'dsh.fillInput': 'deny' },
+  });
+  const stillValid = permissionEngine.checkPermission('demo-app', manifest, 'storage.private', {
+    grantToken: onceStorage.grantToken,
+  });
+  assert.equal(stillValid.allowed, true);
+  assert.equal(stillValid.grantUsed, true);
+});

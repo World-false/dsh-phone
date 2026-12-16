@@ -602,21 +602,107 @@ test('DSH 前端 __ModuleLoader__ 入口契约、40×40 圆按钮贴边、280×4
   assert.equal(fab.props['data-open'], 'true');
   assert.equal(panel.props['data-open'], 'true');
 
-  // Switch to large -> centered with backdrop
+  // Switch to large -> centered without blocking backdrop so DSH chat stays clickable
   dispatchMsg({ type: 'dsh-phone:shell-state', mode: 'large', width: 430, height: 780, runningCount: 1 });
   tree = renderOverlay();
   panel = findEl(tree, (n) => n.props?.className === 'dphp-panel');
   backdrop = findEl(tree, (n) => n.props?.className === 'dphp-backdrop');
   assert.equal(panel.props['data-center'], 'true');
   assert.equal(panel.props['data-size'], 'large');
-  assert.equal(backdrop.props['data-show'], 'true');
+  assert.equal(backdrop.props['data-show'], 'false');
 
-  // Switch to tablet -> centered with backdrop
-  dispatchMsg({ type: 'dsh-phone:shell-state', mode: 'tablet', width: 900, height: 660, runningCount: 1 });
+  // Verify 8 Windows resize handles exist and drag-start -> drag-move updates position cleanly
+  const handles = [];
+  const collectHandles = (n) => {
+    if (!n || typeof n !== 'object') return;
+    if (n.props?.className === 'dphp-rh') handles.push(n);
+    for (const c of n.children || []) collectHandles(c);
+  };
+  collectHandles(panel);
+  assert.equal(handles.length, 8);
+  dispatchMsg({ type: 'dsh-phone:drag-start', screenX: 100, screenY: 100 });
+  dispatchMsg({ type: 'dsh-phone:drag-move', dx: -40, dy: -20 });
+  dispatchMsg({ type: 'dsh-phone:drag-end' });
   tree = renderOverlay();
   panel = findEl(tree, (n) => n.props?.className === 'dphp-panel');
-  assert.equal(panel.props['data-center'], 'true');
+  assert.equal(panel.props['data-center'], 'false');
+
+  // Fullscreen shows backdrop, exit fullscreen hides it
+  dispatchMsg({ type: 'dsh-phone:shell-state', mode: 'large', width: 430, height: 780, fullscreen: true });
+  tree = renderOverlay();
+  backdrop = findEl(tree, (n) => n.props?.className === 'dphp-backdrop');
+  assert.equal(backdrop.props['data-show'], 'true');
+  dispatchMsg({ type: 'dsh-phone:shell-state', mode: 'tablet', width: 900, height: 660, fullscreen: false });
+  tree = renderOverlay();
+  panel = findEl(tree, (n) => n.props?.className === 'dphp-panel');
   assert.equal(panel.props['data-size'], 'tablet');
+
+  // Toggle maximize -> data-maximized="true"
+  dispatchMsg({ type: 'dsh-phone:toggle-maximize', maximized: true });
+  tree = renderOverlay();
+  panel = findEl(tree, (n) => n.props?.className === 'dphp-panel');
+  assert.equal(panel.props['data-maximized'], 'true');
+  dispatchMsg({ type: 'dsh-phone:toggle-maximize', maximized: false });
+
+  // Verify restore-shell-window & custom per-app set-preset preserve hasUserPosition and exact size
+  dispatchMsg({
+    type: 'dsh-phone:restore-shell-window',
+    mode: 'large',
+    width: 372,
+    height: 451,
+    x: 110,
+    y: 75,
+    hasUserPosition: true,
+    maximized: false,
+  });
+  tree = renderOverlay();
+  panel = findEl(tree, (n) => n.props?.className === 'dphp-panel');
+  assert.equal(panel.props.style.width, '372px');
+  assert.equal(panel.props.style.height, '451px');
+  assert.equal(panel.props.style.left, '110px');
+  assert.equal(panel.props.style.top, '75px');
+  assert.equal(panel.props['data-center'], 'false');
+
+  // Return to desktop preset keeps custom position (x=110, y=75) while changing size
+  dispatchMsg({
+    type: 'dsh-phone:set-preset',
+    mode: 'mini',
+    width: 280,
+    height: 420,
+    preservePosition: true,
+  });
+  tree = renderOverlay();
+  panel = findEl(tree, (n) => n.props?.className === 'dphp-panel');
+  assert.equal(panel.props.style.width, '280px');
+  assert.equal(panel.props.style.height, '420px');
+  assert.equal(panel.props.style.left, '110px');
+  assert.equal(panel.props.style.top, '75px');
+
+  // Drag to top edge from (109, 200) -> maximize -> restore back to pre-drag (109, 200) (#8)
+  dispatchMsg({
+    type: 'dsh-phone:restore-shell-window',
+    mode: 'mini',
+    width: 280,
+    height: 420,
+    x: 109,
+    y: 200,
+    hasUserPosition: true,
+    maximized: false,
+  });
+  dispatchMsg({ type: 'dsh-phone:drag-start', screenX: 200, screenY: 210 });
+  dispatchMsg({ type: 'dsh-phone:drag-move', dx: 20, dy: -198 });
+  dispatchMsg({ type: 'dsh-phone:drag-end' });
+  tree = renderOverlay();
+  panel = findEl(tree, (n) => n.props?.className === 'dphp-panel');
+  assert.equal(panel.props['data-maximized'], 'true');
+  dispatchMsg({ type: 'dsh-phone:toggle-maximize', maximized: false });
+  tree = renderOverlay();
+  panel = findEl(tree, (n) => n.props?.className === 'dphp-panel');
+  assert.equal(panel.props['data-maximized'], 'false');
+  assert.equal(panel.props.style.left, '109px');
+  assert.equal(panel.props.style.top, '200px');
+  assert.equal(panel.props.style.width, '280px');
+  assert.equal(panel.props.style.height, '420px');
 
   // Collapse via inner status bar button message
   dispatchMsg({ type: 'dsh-phone:collapse' });

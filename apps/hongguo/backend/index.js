@@ -31,6 +31,7 @@ const SEARCH_TERMS = ['总裁', '重生', '逆袭'];
 const STREAM_PREFERENCE = ['file', 'hls', 'dash'];
 const MAX_RPC_BODY_BYTES = 64 * 1024;
 const MEDIA_KEEP = 40;
+const DEFAULT_CACHE_LIMIT_BYTES = 512 * 1024 * 1024;
 const PROXY_BASE = '../../api/apps/hongguo/backend/proxy';
 
 const ERROR_TEXT = {
@@ -145,11 +146,27 @@ function coverConverter(runFfmpeg) {
   };
 }
 
-function createHongguoService({ dataDir }) {
+function createHongguoService({ dataDir, cacheDir, cacheLimitBytes }) {
   const resolvedDir = dataDir || resolve(__dirname, '../.runtime-data');
+  const resolvedCacheDir = cacheDir || join(resolvedDir, 'cache');
+  const maxCacheBytes = Number(cacheLimitBytes) > 0 ? Number(cacheLimitBytes) : DEFAULT_CACHE_LIMIT_BYTES;
   const profilePath = join(resolvedDir, 'anonymous.json');
-  const coverDir = join(resolvedDir, 'covers');
-  const mediaDir = join(resolvedDir, 'media');
+  const coverDir = join(resolvedCacheDir, 'covers');
+  const mediaDir = join(resolvedCacheDir, 'media');
+
+  async function cleanupPartialTempFiles() {
+    for (const dir of [coverDir, mediaDir]) {
+      try {
+        const names = await readdir(dir);
+        await Promise.all(
+          names.filter((f) => f.includes('.part')).map((f) => rm(join(dir, f), { force: true }).catch(() => {})),
+        );
+      } catch {
+        // 忽略首次目录未创建
+      }
+    }
+  }
+  void cleanupPartialTempFiles();
 
   const ffmpegBin =
     [
@@ -234,10 +251,30 @@ function createHongguoService({ dataDir }) {
 
   async function pruneMedia() {
     try {
-      const names = (await readdir(mediaDir)).filter((f) => f.endsWith('.mp4') && !f.includes('.part'));
-      const rows = await Promise.all(names.map(async (f) => ({ name: f, at: (await stat(join(mediaDir, f))).mtimeMs })));
-      rows.sort((a, b) => b.at - a.at);
-      await Promise.all(rows.slice(MEDIA_KEEP).map((row) => rm(join(mediaDir, row.name), { force: true })));
+      const entries = [];
+      for (const dir of [mediaDir, coverDir]) {
+        const names = await readdir(dir).catch(() => []);
+        for (const f of names) {
+          if (f.includes('.part')) continue;
+          const full = join(dir, f);
+          const s = await stat(full).catch(() => null);
+          if (s && s.isFile()) {
+            entries.push({ full, dir, name: f, size: s.size || 0, at: s.mtimeMs || 0 });
+          }
+        }
+      }
+      entries.sort((a, b) => b.at - a.at);
+      let mediaCount = 0;
+      let totalBytes = 0;
+      for (const item of entries) {
+        const isMedia = item.dir === mediaDir && item.name.endsWith('.mp4');
+        if (isMedia) mediaCount += 1;
+        totalBytes += item.size;
+        if ((isMedia && mediaCount > MEDIA_KEEP) || totalBytes > maxCacheBytes) {
+          await rm(item.full, { force: true }).catch(() => {});
+          totalBytes -= item.size;
+        }
+      }
     } catch {
       // 忽略清理异常
     }
@@ -983,22 +1020,29 @@ function createHongguoService({ dataDir }) {
   // 启动后异步预热首屏片单，减少首次点开等待时间
   refreshFeed().catch(() => {});
 
-  return { methods, serveCover, serveMedia, proxyStream, hasFfmpeg };
+  return { methods, serveCover, serveMedia, proxyStream, hasFfmpeg, cleanupPartialTempFiles };
 }
 
 let service;
+function ensureService(env) {
+  service ??= createHongguoService({
+    dataDir: env.dataDir,
+    cacheDir: env.cacheDir,
+    cacheLimitBytes: env.cacheLimitBytes,
+  });
+  return service;
+}
+
 const backendApp = createBackendApp({
   async onHealth() {
-    service ??= createHongguoService({ dataDir: backendApp.env.dataDir });
     return {
       ok: true,
       appId: backendApp.env.appId,
       pid: process.pid,
-      ffmpeg: await service.hasFfmpeg(),
     };
   },
   async onRequest(req, res, { env, url }) {
-    service ??= createHongguoService({ dataDir: env.dataDir });
+    const svc = ensureService(env);
     if (url.pathname === '/api' && req.method === 'POST') {
       let body;
       try {
@@ -1007,7 +1051,7 @@ const backendApp = createBackendApp({
         return sendJson(res, 400, { ok: false, error: '请求体不是合法 JSON' });
       }
       const methodName = String(body?.method ?? '').trim();
-      const fn = service.methods[methodName];
+      const fn = svc.methods[methodName];
       if (typeof fn !== 'function') {
         return sendJson(res, 404, { ok: false, error: `不支持的方法：${methodName}` });
       }
@@ -1024,17 +1068,21 @@ const backendApp = createBackendApp({
     }
 
     if (url.pathname === '/cover' && (req.method === 'GET' || req.method === 'HEAD')) {
-      return service.serveCover(req, res, url);
+      return svc.serveCover(req, res, url);
     }
     if (url.pathname === '/media' && (req.method === 'GET' || req.method === 'HEAD')) {
       const episodeId = safeId(url.searchParams.get('episode'));
       if (!episodeId) return sendJson(res, 400, { ok: false, error: '无效的剧集编号' });
-      return service.serveMedia(req, res, episodeId);
+      return svc.serveMedia(req, res, episodeId);
     }
     if (url.pathname === '/stream' && (req.method === 'GET' || req.method === 'HEAD')) {
-      return service.proxyStream(req, res, url.searchParams.get('u') ?? '');
+      return svc.proxyStream(req, res, url.searchParams.get('u') ?? '');
     }
   },
+});
+
+process.on('SIGTERM', () => {
+  void service?.cleanupPartialTempFiles?.();
 });
 
 await backendApp.start();
